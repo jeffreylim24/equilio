@@ -180,6 +180,7 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 		sendInternalError(w, "deduct balance", err)
 		return
 	}
+
 	_, err = qtx.AddAccountBalance(r.Context(), db.AddAccountBalanceParams{
 		Amount: req.Amount,
 		ID:     req.ToAccountID,
@@ -188,6 +189,7 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 		sendInternalError(w, "add balance", err)
 		return
 	}
+
 	transfer, err := qtx.CreateNewTransfer(r.Context(), db.CreateNewTransferParams{
 		FromAccountID: req.FromAccountID,
 		ToAccountID:   req.ToAccountID,
@@ -195,6 +197,25 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		sendInternalError(w, "create new transfer", err)
+		return
+	}
+
+	_, err = qtx.CreateEntry(r.Context(), db.CreateEntryParams{
+		TransferID: transfer.ID,
+		AccountID:  transfer.FromAccountID,
+		Amount:     -req.Amount,
+	})
+	if err != nil {
+		sendInternalError(w, "create from entry", err)
+		return
+	}
+	_, err = qtx.CreateEntry(r.Context(), db.CreateEntryParams{
+		TransferID: transfer.ID,
+		AccountID:  transfer.ToAccountID,
+		Amount:     req.Amount,
+	})
+	if err != nil {
+		sendInternalError(w, "create to entry", err)
 		return
 	}
 
