@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/jeffreylim24/equilio/backend/db"
@@ -206,5 +207,87 @@ func TestCreateTransfer_RollsBackWhenInsertFails(t *testing.T) {
 	}
 	if n != 0 {
 		t.Errorf("transfers = %d, want 0", n)
+	}
+}
+
+// TestCreateTransfer_ConcurrentWithdrawals sends 50 simultaneous 10-cent transfers from an
+// account holding 100, so exactly 10 can succeed and the other 40 must be refused with 409.
+func TestCreateTransfer_ConcurrentWithdrawals(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	resetDB(t)
+
+	from, err := srv.queries.CreateAccount(t.Context(), "Sender")
+	if err != nil {
+		t.Fatalf("create from account: %v", err)
+	}
+	to, err := srv.queries.CreateAccount(t.Context(), "Receiver")
+	if err != nil {
+		t.Fatalf("create to account: %v", err)
+	}
+
+	// The API can't add money, so seed it directly.
+	_, err = testPool.Exec(t.Context(), "UPDATE accounts SET balance = $1 WHERE id = $2", 100, from.ID)
+	if err != nil {
+		t.Fatalf("seed account %d: %v", from.ID, err)
+	}
+
+	payload, err := json.Marshal(map[string]int64{
+		"from_account_id": from.ID,
+		"to_account_id":   to.ID,
+		"amount":          10,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	codes := make([]int, 50)
+	h := srv.routes()
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Go(func() {
+			// A reader is consumed once read, so each request needs its own.
+			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			// Each goroutine writes only its own slot, so no mutex is needed.
+			// t.Fatal is not allowed here (it must run on the test's goroutine);
+			// all checks happen after Wait.
+			codes[i] = rec.Code
+		})
+	}
+	wg.Wait()
+
+	got := map[int]int{}
+	for _, c := range codes {
+		got[c]++
+	}
+	if got[http.StatusCreated] != 10 || got[http.StatusConflict] != 40 {
+		t.Errorf("statuses = %v, want 10 x 201, 40 x 409", got)
+	}
+
+	for _, c := range []struct {
+		name string
+		id   int64
+		want int64
+	}{
+		{"from", from.ID, 0},
+		{"to", to.ID, 100},
+	} {
+		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
+		if err != nil {
+			t.Fatalf("read %s account: %v", c.name, err)
+		}
+		if acc.Balance != c.want {
+			t.Errorf("%s balance = %d, want %d", c.name, acc.Balance, c.want)
+		}
+	}
+
+	var n int64
+	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers").Scan(&n)
+	if err != nil {
+		t.Fatalf("count transfers: %v", err)
+	}
+	if n != 10 {
+		t.Errorf("transfers = %d, want 10", n)
 	}
 }

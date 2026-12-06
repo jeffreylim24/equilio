@@ -99,8 +99,6 @@ func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request) {
 // records a transfer row; it returns 201 with that row. It returns 400 for bad
 // input (malformed JSON, non-positive IDs or amount, same account on both sides),
 // 404 if either account doesn't exist, and 409 if the source balance is too low.
-//
-// Naive on purpose: correct one request at a time, not yet under concurrency.
 func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		FromAccountID int64 `json:"from_account_id"`
@@ -133,7 +131,8 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(r.Context())
 	qtx := s.queries.WithTx(tx)
 
-	fromAccount, err := qtx.GetAccountByID(r.Context(), req.FromAccountID)
+	// Locked so concurrent transfers from this account check the committed balance, not a stale one.
+	fromAccount, err := qtx.GetAccountByIDForUpdate(r.Context(), req.FromAccountID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		sendError(w, http.StatusNotFound, fmt.Sprintf("from account %d not found", req.FromAccountID))
 		return

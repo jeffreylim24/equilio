@@ -70,3 +70,16 @@ func (q *Queries) GetAccountByID(ctx context.Context, id int64) (Account, error)
 	err := row.Scan(&i.ID, &i.Name, &i.Balance)
 	return i, err
 }
+
+const getAccountByIDForUpdate = `-- name: GetAccountByIDForUpdate :one
+SELECT id, name, balance FROM accounts
+WHERE id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetAccountByIDForUpdate(ctx context.Context, id int64) (Account, error) {
+	row := q.db.QueryRow(ctx, getAccountByIDForUpdate, id)
+	var i Account
+	err := row.Scan(&i.ID, &i.Name, &i.Balance)
+	return i, err
+}

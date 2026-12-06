@@ -6,6 +6,11 @@ RETURNING *;
 SELECT * FROM accounts
 WHERE id = $1;
 
+-- name: GetAccountByIDForUpdate :one
+SELECT * FROM accounts
+WHERE id = $1
+FOR UPDATE;
+
 -- name: DeductAccountBalance :one
 UPDATE accounts
 SET balance = balance - @amount
