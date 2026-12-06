@@ -131,24 +131,41 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(r.Context())
 	qtx := s.queries.WithTx(tx)
 
-	// Locked so concurrent transfers from this account check the committed balance, not a stale one.
-	fromAccount, err := qtx.GetAccountByIDForUpdate(r.Context(), req.FromAccountID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		sendError(w, http.StatusNotFound, fmt.Sprintf("from account %d not found", req.FromAccountID))
-		return
+	// getAccountForUpdate sends the 404 or 500 itself, so on false the caller just returns.
+	// Each read is checked before the next one runs: after a failed statement the
+	// transaction is aborted and a second read would only report 25P02.
+	getAccountForUpdate := func(id int64, side string) (db.Account, bool) {
+		acc, err := qtx.GetAccountByIDForUpdate(r.Context(), id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			sendError(w, http.StatusNotFound, fmt.Sprintf("%s account %d not found", side, id))
+			return acc, false
+		}
+		if err != nil {
+			sendInternalError(w, "get "+side+" account", err)
+			return acc, false
+		}
+		return acc, true
 	}
-	if err != nil {
-		sendInternalError(w, "get from account", err)
-		return
-	}
-	_, err = qtx.GetAccountByID(r.Context(), req.ToAccountID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		sendError(w, http.StatusNotFound, fmt.Sprintf("to account %d not found", req.ToAccountID))
-		return
-	}
-	if err != nil {
-		sendInternalError(w, "get to account", err)
-		return
+
+	// Both rows are locked so the balance check sees the committed balance, not a stale one.
+	// Lower ID first: every transfer takes the locks in the same order, so opposite-direction
+	// transfers can't deadlock.
+	var fromAccount db.Account
+	var ok bool
+	if req.FromAccountID < req.ToAccountID {
+		if fromAccount, ok = getAccountForUpdate(req.FromAccountID, "from"); !ok {
+			return
+		}
+		if _, ok = getAccountForUpdate(req.ToAccountID, "to"); !ok {
+			return
+		}
+	} else {
+		if _, ok = getAccountForUpdate(req.ToAccountID, "to"); !ok {
+			return
+		}
+		if fromAccount, ok = getAccountForUpdate(req.FromAccountID, "from"); !ok {
+			return
+		}
 	}
 	if req.Amount > fromAccount.Balance {
 		sendError(w, http.StatusConflict, "insufficient balance")

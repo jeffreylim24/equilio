@@ -128,6 +128,68 @@ func TestGetAccountByID_NotFound(t *testing.T) {
 	}
 }
 
+// TestCreateTransfer_AccountNotFound sends transfers where either side is missing, with the
+// missing ID both below and above the existing one. Locks are taken lowest ID first, so the
+// cases cover both lock orders, and each 404 must name the missing side and ID.
+func TestCreateTransfer_AccountNotFound(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	resetDB(t)
+
+	gone, err := srv.queries.CreateAccount(t.Context(), "Gone")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	existing, err := srv.queries.CreateAccount(t.Context(), "Existing")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	// Deleted so there is a missing ID below the existing one; IDs are never reused.
+	if _, err := testPool.Exec(t.Context(), "DELETE FROM accounts WHERE id = $1", gone.ID); err != nil {
+		t.Fatalf("delete account %d: %v", gone.ID, err)
+	}
+	missingLow, missingHigh := gone.ID, existing.ID+1
+
+	for _, c := range []struct {
+		name     string
+		from, to int64
+		want     string
+	}{
+		{"from missing, lower ID", missingLow, existing.ID, fmt.Sprintf("from account %d not found", missingLow)},
+		{"from missing, higher ID", missingHigh, existing.ID, fmt.Sprintf("from account %d not found", missingHigh)},
+		{"to missing, lower ID", existing.ID, missingLow, fmt.Sprintf("to account %d not found", missingLow)},
+		{"to missing, higher ID", existing.ID, missingHigh, fmt.Sprintf("to account %d not found", missingHigh)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]int64{
+				"from_account_id": c.from,
+				"to_account_id":   c.to,
+				"amount":          10,
+			})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusNotFound, rec.Body.String())
+			}
+
+			var got struct {
+				Error string `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+				t.Fatalf("decode body: %v (body: %s)", err, rec.Body.String())
+			}
+			if got.Error != c.want {
+				t.Errorf("error = %q, want %q", got.Error, c.want)
+			}
+		})
+	}
+}
+
 // TestCreateTransfer_RollsBackWhenInsertFails forces the transfer insert to fail after
 // both balance updates have run, and checks that neither update sticks.
 func TestCreateTransfer_RollsBackWhenInsertFails(t *testing.T) {
@@ -289,5 +351,94 @@ func TestCreateTransfer_ConcurrentWithdrawals(t *testing.T) {
 	}
 	if n != 10 {
 		t.Errorf("transfers = %d, want 10", n)
+	}
+}
+
+// TestCreateTransfer_Crossfire sends 50 simultaneous 10-cent transfers between two accounts
+// holding 1000 each, half A→B and half B→A. Neither balance can run short, so every transfer
+// must succeed and both balances end where they started.
+func TestCreateTransfer_Crossfire(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	resetDB(t)
+
+	account_A, err := srv.queries.CreateAccount(t.Context(), "Alice")
+	if err != nil {
+		t.Fatalf("create Alice account: %v", err)
+	}
+	account_B, err := srv.queries.CreateAccount(t.Context(), "Bob")
+	if err != nil {
+		t.Fatalf("create Bob account: %v", err)
+	}
+
+	// The API can't add money, so seed it directly.
+	_, err = testPool.Exec(t.Context(), "UPDATE accounts SET balance = $1 WHERE id = $2", 1000, account_A.ID)
+	if err != nil {
+		t.Fatalf("seed account %d: %v", account_A.ID, err)
+	}
+	_, err = testPool.Exec(t.Context(), "UPDATE accounts SET balance = $1 WHERE id = $2", 1000, account_B.ID)
+	if err != nil {
+		t.Fatalf("seed account %d: %v", account_B.ID, err)
+	}
+
+	bodies := make([][]byte, 2)
+	for i, dir := range []struct{ from, to int64 }{
+		{account_A.ID, account_B.ID},
+		{account_B.ID, account_A.ID},
+	} {
+		bodies[i], err = json.Marshal(map[string]int64{
+			"from_account_id": dir.from,
+			"to_account_id":   dir.to,
+			"amount":          10,
+		})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+	}
+
+	codes := make([]int, 50)
+	h := srv.routes()
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Go(func() {
+			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(bodies[i%2]))
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			codes[i] = rec.Code
+		})
+	}
+	wg.Wait()
+
+	got := map[int]int{}
+	for _, c := range codes {
+		got[c]++
+	}
+	if got[http.StatusCreated] != 50 {
+		t.Errorf("statuses = %v, want 50 x 201", got)
+	}
+
+	// Equal transfers each way, so both balances end where they started.
+	for _, c := range []struct {
+		name string
+		id   int64
+	}{
+		{"A", account_A.ID},
+		{"B", account_B.ID},
+	} {
+		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
+		if err != nil {
+			t.Fatalf("read account %s: %v", c.name, err)
+		}
+		if acc.Balance != 1000 {
+			t.Errorf("account %s balance = %d, want 1000", c.name, acc.Balance)
+		}
+	}
+
+	var n int64
+	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers").Scan(&n)
+	if err != nil {
+		t.Fatalf("count transfers: %v", err)
+	}
+	if n != 50 {
+		t.Errorf("transfers = %d, want 50", n)
 	}
 }
