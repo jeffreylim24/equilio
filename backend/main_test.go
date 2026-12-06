@@ -97,7 +97,7 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 // table referencing these that is missing from the list makes TRUNCATE fail loudly.
 func resetDB(t *testing.T) {
 	t.Helper()
-	_, err := testPool.Exec(t.Context(), "TRUNCATE transfers, accounts RESTART IDENTITY")
+	_, err := testPool.Exec(t.Context(), "TRUNCATE accounts, transfers, entries RESTART IDENTITY")
 	if err != nil {
 		t.Fatalf("reset test DB: %v", err)
 	}

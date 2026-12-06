@@ -9,5 +9,21 @@ CREATE TABLE transfers (
   CONSTRAINT accounts_different   CHECK (from_account_id <> to_account_id)
 );
 
+-- +goose StatementBegin
+CREATE FUNCTION forbid_update_delete() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION '% is append-only', TG_TABLE_NAME
+    USING HINT = 'Post a reversal instead.';
+END;
+$$;
+-- +goose StatementEnd
+
+CREATE TRIGGER transfers_append_only
+  BEFORE UPDATE OR DELETE ON transfers
+  FOR EACH STATEMENT
+  EXECUTE FUNCTION forbid_update_delete();
+
 -- +goose Down
 DROP TABLE transfers;
+DROP FUNCTION forbid_update_delete();

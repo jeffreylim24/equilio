@@ -14,6 +14,14 @@ type Account struct {
 	Balance int64  `json:"balance"`
 }
 
+type Entry struct {
+	ID         int64              `json:"id"`
+	TransferID int64              `json:"transfer_id"`
+	AccountID  int64              `json:"account_id"`
+	Amount     int64              `json:"amount"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
 type Transfer struct {
 	ID            int64              `json:"id"`
 	FromAccountID int64              `json:"from_account_id"`
