@@ -90,15 +90,22 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-// resetDB empties the app tables. Call it first in every test: resetting at the start
-// rather than the end leaves a failed test's rows in place for debugging.
+// resetDB empties the app tables and creates the funding account, returning its ID. Call it
+// first in every test: resetting at the start rather than the end leaves a failed test's rows
+// in place for debugging.
 //
 // goose_db_version is not listed, or goose would re-run migrations. No CASCADE, so a new
 // table referencing these that is missing from the list makes TRUNCATE fail loudly.
-func resetDB(t *testing.T) {
+func resetDB(t *testing.T) (fundingID int64) {
 	t.Helper()
 	_, err := testPool.Exec(t.Context(), "TRUNCATE entries, transfers, accounts RESTART IDENTITY")
 	if err != nil {
 		t.Fatalf("reset test DB: %v", err)
 	}
+	err = testPool.QueryRow(t.Context(),
+		"INSERT INTO accounts (name, is_funding) VALUES ('Funding', true) RETURNING id").Scan(&fundingID)
+	if err != nil {
+		t.Fatalf("create funding account: %v", err)
+	}
+	return fundingID
 }

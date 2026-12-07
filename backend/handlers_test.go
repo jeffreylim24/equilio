@@ -45,12 +45,12 @@ func TestCreateAccount_BlankName(t *testing.T) {
 			}
 
 			var n int64
-			err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM accounts").Scan(&n)
+			err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM accounts WHERE NOT is_funding").Scan(&n)
 			if err != nil {
 				t.Fatalf("count accounts: %v", err)
 			}
 			if n != 0 {
-				t.Errorf("accounts = %d, want 0", n)
+				t.Errorf("merchant accounts = %d, want 0", n)
 			}
 		})
 	}
@@ -187,6 +187,128 @@ func TestCreateTransfer_AccountNotFound(t *testing.T) {
 				t.Errorf("error = %q, want %q", got.Error, c.want)
 			}
 		})
+	}
+}
+
+// TestCreateTransfer_FromFundingAccount sends money from a funding account holding 0. It must
+// succeed and leave the funding account negative, because that is how money enters the system.
+func TestCreateTransfer_FromFundingAccount(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	fundingID := resetDB(t)
+
+	merchant, err := srv.queries.CreateAccount(t.Context(), "Merchant")
+	if err != nil {
+		t.Fatalf("create merchant account: %v", err)
+	}
+
+	payload, err := json.Marshal(map[string]int64{
+		"from_account_id": fundingID,
+		"to_account_id":   merchant.ID,
+		"amount":          500,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+
+	for _, c := range []struct {
+		name string
+		id   int64
+		want int64
+	}{
+		{"funding", fundingID, -500},
+		{"merchant", merchant.ID, 500},
+	} {
+		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
+		if err != nil {
+			t.Fatalf("read %s account: %v", c.name, err)
+		}
+		if acc.Balance != c.want {
+			t.Errorf("%s balance = %d, want %d", c.name, acc.Balance, c.want)
+		}
+	}
+}
+
+// TestCreateTransfer_InsufficientBalance sends more than a normal account holds. It must be
+// refused with 409 and leave both balances and the transfers table unchanged.
+func TestCreateTransfer_InsufficientBalance(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	fundingID := resetDB(t)
+
+	sender, err := srv.queries.CreateAccount(t.Context(), "Sender")
+	if err != nil {
+		t.Fatalf("create sender account: %v", err)
+	}
+	receiver, err := srv.queries.CreateAccount(t.Context(), "Receiver")
+	if err != nil {
+		t.Fatalf("create receiver account: %v", err)
+	}
+
+	postTransfer := func(from, to, amount int64) *httptest.ResponseRecorder {
+		payload, err := json.Marshal(map[string]int64{
+			"from_account_id": from,
+			"to_account_id":   to,
+			"amount":          amount,
+		})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+		rec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Seed through the funding account so the sender's 100 has ledger entries.
+	if rec := postTransfer(fundingID, sender.ID, 100); rec.Code != http.StatusCreated {
+		t.Fatalf("seed: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+
+	rec := postTransfer(sender.ID, receiver.ID, 500)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusConflict, rec.Body.String())
+	}
+	var got struct {
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+		t.Fatalf("decode body: %v (body: %s)", err, rec.Body.String())
+	}
+	if got.Error == "" {
+		t.Errorf("error message is empty")
+	}
+
+	for _, c := range []struct {
+		name string
+		id   int64
+		want int64
+	}{
+		{"sender", sender.ID, 100},
+		{"receiver", receiver.ID, 0},
+	} {
+		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
+		if err != nil {
+			t.Fatalf("read %s account: %v", c.name, err)
+		}
+		if acc.Balance != c.want {
+			t.Errorf("%s balance = %d, want %d (unchanged)", c.name, acc.Balance, c.want)
+		}
+	}
+
+	// Only the seed transfer should exist.
+	var n int64
+	if err := testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers").Scan(&n); err != nil {
+		t.Fatalf("count transfers: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("transfers = %d, want 1 (the seed only)", n)
 	}
 }
 

@@ -167,7 +167,7 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.Amount > fromAccount.Balance {
+	if !fromAccount.IsFunding && req.Amount > fromAccount.Balance {
 		sendError(w, http.StatusConflict, "insufficient balance")
 		return
 	}
