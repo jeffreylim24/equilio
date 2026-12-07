@@ -56,6 +56,34 @@ func (q *Queries) ListBalanceMismatches(ctx context.Context) ([]ListBalanceMisma
 	return items, nil
 }
 
+const listTransfersWithoutEntries = `-- name: ListTransfersWithoutEntries :many
+SELECT t.id AS transfer_id
+FROM transfers t
+LEFT JOIN entries e ON e.transfer_id = t.id
+WHERE e.id IS NULL
+ORDER BY t.id
+`
+
+func (q *Queries) ListTransfersWithoutEntries(ctx context.Context) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listTransfersWithoutEntries)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var transfer_id int64
+		if err := rows.Scan(&transfer_id); err != nil {
+			return nil, err
+		}
+		items = append(items, transfer_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUnbalancedTransfers = `-- name: ListUnbalancedTransfers :many
 SELECT transfer_id, SUM(amount)::bigint AS total
 FROM entries

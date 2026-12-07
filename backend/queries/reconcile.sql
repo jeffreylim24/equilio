@@ -16,3 +16,10 @@ ORDER BY a.id;
 -- name: GetLedgerTotal :one
 SELECT COALESCE(SUM(amount), 0)::bigint AS total
 FROM entries;
+
+-- name: ListTransfersWithoutEntries :many
+SELECT t.id AS transfer_id
+FROM transfers t
+LEFT JOIN entries e ON e.transfer_id = t.id
+WHERE e.id IS NULL
+ORDER BY t.id;
