@@ -13,6 +13,23 @@ import (
 	"github.com/jeffreylim24/equilio/backend/db"
 )
 
+// postTransfer sends POST /transfers through the real routes and returns the recorded response.
+func postTransfer(t *testing.T, srv *Server, from, to, amount int64) *httptest.ResponseRecorder {
+	t.Helper()
+	payload, err := json.Marshal(map[string]int64{
+		"from_account_id": from,
+		"to_account_id":   to,
+		"amount":          amount,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	return rec
+}
+
 func TestCreateAccount_BlankName(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 
@@ -250,27 +267,12 @@ func TestCreateTransfer_InsufficientBalance(t *testing.T) {
 		t.Fatalf("create receiver account: %v", err)
 	}
 
-	postTransfer := func(from, to, amount int64) *httptest.ResponseRecorder {
-		payload, err := json.Marshal(map[string]int64{
-			"from_account_id": from,
-			"to_account_id":   to,
-			"amount":          amount,
-		})
-		if err != nil {
-			t.Fatalf("marshal: %v", err)
-		}
-		req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
-		rec := httptest.NewRecorder()
-		srv.routes().ServeHTTP(rec, req)
-		return rec
-	}
-
 	// Seed through the funding account so the sender's 100 has ledger entries.
-	if rec := postTransfer(fundingID, sender.ID, 100); rec.Code != http.StatusCreated {
+	if rec := postTransfer(t, srv, fundingID, sender.ID, 100); rec.Code != http.StatusCreated {
 		t.Fatalf("seed: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
 	}
 
-	rec := postTransfer(sender.ID, receiver.ID, 500)
+	rec := postTransfer(t, srv, sender.ID, receiver.ID, 500)
 
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusConflict, rec.Body.String())
@@ -309,6 +311,71 @@ func TestCreateTransfer_InsufficientBalance(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("transfers = %d, want 1 (the seed only)", n)
+	}
+}
+
+// TestCreateTransfer_WritesBalancedEntries seeds an account from the funding account, then
+// transfers between two merchants. Every transfer must leave two entries, all entries must sum
+// to 0, and each account's entries must add up to its balance.
+func TestCreateTransfer_WritesBalancedEntries(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	fundingID := resetDB(t)
+
+	alice, err := srv.queries.CreateAccount(t.Context(), "Alice")
+	if err != nil {
+		t.Fatalf("create alice: %v", err)
+	}
+	bob, err := srv.queries.CreateAccount(t.Context(), "Bob")
+	if err != nil {
+		t.Fatalf("create bob: %v", err)
+	}
+
+	if rec := postTransfer(t, srv, fundingID, alice.ID, 1000); rec.Code != http.StatusCreated {
+		t.Fatalf("seed: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+	if rec := postTransfer(t, srv, alice.ID, bob.ID, 300); rec.Code != http.StatusCreated {
+		t.Fatalf("transfer: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+
+	var transfers, entries, total int64
+	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers").Scan(&transfers)
+	if err != nil {
+		t.Fatalf("count transfers: %v", err)
+	}
+	// SUM of bigint is numeric, and NULL over zero rows; cast and COALESCE so it scans into int64.
+	err = testPool.QueryRow(t.Context(),
+		"SELECT count(*), COALESCE(SUM(amount), 0)::bigint FROM entries").Scan(&entries, &total)
+	if err != nil {
+		t.Fatalf("count entries: %v", err)
+	}
+	if entries != 2*transfers {
+		t.Errorf("entries = %d, want %d (2 per transfer, %d transfers)", entries, 2*transfers, transfers)
+	}
+	if total != 0 {
+		t.Errorf("sum of all entries = %d, want 0", total)
+	}
+
+	for _, c := range []struct {
+		name string
+		id   int64
+	}{
+		{"funding", fundingID},
+		{"alice", alice.ID},
+		{"bob", bob.ID},
+	} {
+		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
+		if err != nil {
+			t.Fatalf("read %s account: %v", c.name, err)
+		}
+		var sum int64
+		err = testPool.QueryRow(t.Context(),
+			"SELECT COALESCE(SUM(amount), 0)::bigint FROM entries WHERE account_id = $1", c.id).Scan(&sum)
+		if err != nil {
+			t.Fatalf("sum %s entries: %v", c.name, err)
+		}
+		if sum != acc.Balance {
+			t.Errorf("%s: entries sum to %d, balance is %d", c.name, sum, acc.Balance)
+		}
 	}
 }
 
