@@ -379,55 +379,42 @@ func TestCreateTransfer_WritesBalancedEntries(t *testing.T) {
 	}
 }
 
-// TestCreateTransfer_RollsBackWhenInsertFails forces the transfer insert to fail after
-// both balance updates have run, and checks that neither update sticks.
-func TestCreateTransfer_RollsBackWhenInsertFails(t *testing.T) {
+// TestCreateTransfer_RollsBackWhenLastEntryFails forces the credit entry, the last write of
+// a transfer, to fail. Both balance updates, the transfer row and the debit entry have run by
+// then, and none of them may stick.
+func TestCreateTransfer_RollsBackWhenLastEntryFails(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
-	resetDB(t)
+	fundingID := resetDB(t)
 
-	from, err := srv.queries.CreateAccount(t.Context(), "Sender")
+	sender, err := srv.queries.CreateAccount(t.Context(), "Sender")
 	if err != nil {
-		t.Fatalf("create from account: %v", err)
+		t.Fatalf("create sender account: %v", err)
 	}
-	to, err := srv.queries.CreateAccount(t.Context(), "Receiver")
+	receiver, err := srv.queries.CreateAccount(t.Context(), "Receiver")
 	if err != nil {
-		t.Fatalf("create to account: %v", err)
+		t.Fatalf("create receiver account: %v", err)
+	}
+	if rec := postTransfer(t, srv, fundingID, sender.ID, 100); rec.Code != http.StatusCreated {
+		t.Fatalf("seed: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
 	}
 
-	// The API can't add money, so seed it directly.
-	for id, balance := range map[int64]int64{from.ID: 100, to.ID: 50} {
-		_, err := testPool.Exec(t.Context(), "UPDATE accounts SET balance = $1 WHERE id = $2", balance, id)
-		if err != nil {
-			t.Fatalf("seed account %d: %v", id, err)
-		}
-	}
-
-	// Makes every insert into transfers fail.
+	// Blocks positive entries, so the debit entry is written and the credit entry fails.
+	// Added after the seed, which writes a credit too; NOT VALID skips the seed's existing row.
 	_, err = testPool.Exec(t.Context(),
-		"ALTER TABLE transfers ADD CONSTRAINT test_block_transfers CHECK (false) NOT VALID")
+		"ALTER TABLE entries ADD CONSTRAINT test_block_credits CHECK (amount < 0) NOT VALID")
 	if err != nil {
 		t.Fatalf("add blocking constraint: %v", err)
 	}
 	t.Cleanup(func() {
 		// Not t.Context(): it is already canceled when cleanup runs.
 		_, err := testPool.Exec(context.Background(),
-			"ALTER TABLE transfers DROP CONSTRAINT IF EXISTS test_block_transfers")
+			"ALTER TABLE entries DROP CONSTRAINT IF EXISTS test_block_credits")
 		if err != nil {
 			t.Errorf("drop blocking constraint: %v", err)
 		}
 	})
 
-	payload, err := json.Marshal(map[string]int64{
-		"from_account_id": from.ID,
-		"to_account_id":   to.ID,
-		"amount":          30,
-	})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
+	rec := postTransfer(t, srv, sender.ID, receiver.ID, 30)
 
 	// Any other status means the request never reached the writes.
 	if rec.Code != http.StatusInternalServerError {
@@ -439,8 +426,8 @@ func TestCreateTransfer_RollsBackWhenInsertFails(t *testing.T) {
 		id   int64
 		want int64
 	}{
-		{"from", from.ID, 100},
-		{"to", to.ID, 50},
+		{"sender", sender.ID, 100},
+		{"receiver", receiver.ID, 0},
 	} {
 		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
 		if err != nil {
@@ -451,13 +438,21 @@ func TestCreateTransfer_RollsBackWhenInsertFails(t *testing.T) {
 		}
 	}
 
-	var n int64
-	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers").Scan(&n)
-	if err != nil {
-		t.Fatalf("count transfers: %v", err)
-	}
-	if n != 0 {
-		t.Errorf("transfers = %d, want 0", n)
+	// Only the seed's rows may remain.
+	for _, c := range []struct {
+		table string
+		want  int64
+	}{
+		{"transfers", 1},
+		{"entries", 2},
+	} {
+		var n int64
+		if err := testPool.QueryRow(t.Context(), "SELECT count(*) FROM "+c.table).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", c.table, err)
+		}
+		if n != c.want {
+			t.Errorf("%s = %d, want %d (the seed only)", c.table, n, c.want)
+		}
 	}
 }
 
