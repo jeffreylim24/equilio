@@ -13,7 +13,7 @@ const addAccountBalance = `-- name: AddAccountBalance :one
 UPDATE accounts
 SET balance = balance + $1
 WHERE id = $2
-RETURNING id, name, balance
+RETURNING id, name, balance, is_funding
 `
 
 type AddAccountBalanceParams struct {
@@ -24,19 +24,29 @@ type AddAccountBalanceParams struct {
 func (q *Queries) AddAccountBalance(ctx context.Context, arg AddAccountBalanceParams) (Account, error) {
 	row := q.db.QueryRow(ctx, addAccountBalance, arg.Amount, arg.ID)
 	var i Account
-	err := row.Scan(&i.ID, &i.Name, &i.Balance)
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Balance,
+		&i.IsFunding,
+	)
 	return i, err
 }
 
 const createAccount = `-- name: CreateAccount :one
 INSERT INTO accounts (name) VALUES ($1)
-RETURNING id, name, balance
+RETURNING id, name, balance, is_funding
 `
 
 func (q *Queries) CreateAccount(ctx context.Context, name string) (Account, error) {
 	row := q.db.QueryRow(ctx, createAccount, name)
 	var i Account
-	err := row.Scan(&i.ID, &i.Name, &i.Balance)
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Balance,
+		&i.IsFunding,
+	)
 	return i, err
 }
 
@@ -44,7 +54,7 @@ const deductAccountBalance = `-- name: DeductAccountBalance :one
 UPDATE accounts
 SET balance = balance - $1
 WHERE id = $2
-RETURNING id, name, balance
+RETURNING id, name, balance, is_funding
 `
 
 type DeductAccountBalanceParams struct {
@@ -55,24 +65,34 @@ type DeductAccountBalanceParams struct {
 func (q *Queries) DeductAccountBalance(ctx context.Context, arg DeductAccountBalanceParams) (Account, error) {
 	row := q.db.QueryRow(ctx, deductAccountBalance, arg.Amount, arg.ID)
 	var i Account
-	err := row.Scan(&i.ID, &i.Name, &i.Balance)
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Balance,
+		&i.IsFunding,
+	)
 	return i, err
 }
 
 const getAccountByID = `-- name: GetAccountByID :one
-SELECT id, name, balance FROM accounts
+SELECT id, name, balance, is_funding FROM accounts
 WHERE id = $1
 `
 
 func (q *Queries) GetAccountByID(ctx context.Context, id int64) (Account, error) {
 	row := q.db.QueryRow(ctx, getAccountByID, id)
 	var i Account
-	err := row.Scan(&i.ID, &i.Name, &i.Balance)
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Balance,
+		&i.IsFunding,
+	)
 	return i, err
 }
 
 const getAccountByIDForUpdate = `-- name: GetAccountByIDForUpdate :one
-SELECT id, name, balance FROM accounts
+SELECT id, name, balance, is_funding FROM accounts
 WHERE id = $1
 FOR UPDATE
 `
@@ -80,6 +100,11 @@ FOR UPDATE
 func (q *Queries) GetAccountByIDForUpdate(ctx context.Context, id int64) (Account, error) {
 	row := q.db.QueryRow(ctx, getAccountByIDForUpdate, id)
 	var i Account
-	err := row.Scan(&i.ID, &i.Name, &i.Balance)
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Balance,
+		&i.IsFunding,
+	)
 	return i, err
 }
