@@ -10,18 +10,6 @@ import (
 	"github.com/jeffreylim24/equilio/backend/db"
 )
 
-// createMerchant inserts a merchant whose API key is apiKey and returns its ID.
-func createMerchant(t *testing.T, name, apiKey string) (id int64) {
-	t.Helper()
-	err := testPool.QueryRow(t.Context(),
-		"INSERT INTO merchants (name, api_key_hash) VALUES ($1, sha256($2)) RETURNING id",
-		name, []byte(apiKey)).Scan(&id)
-	if err != nil {
-		t.Fatalf("create merchant %s: %v", name, err)
-	}
-	return id
-}
-
 func TestRequireMerchant(t *testing.T) {
 	resetDB(t)
 	srv := &Server{queries: db.New(testPool), pool: testPool}
