@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -115,24 +114,18 @@ func TestReconcile_FindsPlantedDamage(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := &Server{queries: db.New(testPool), pool: testPool}
 			resetDB(t)
 
 			alice := createAccount(t, "Alice")
 			bob := createAccount(t, "Bob")
 			seed(t, alice.ID, 1000)
-			rec := postTransfer(t, srv, "Alice", alice.ID, bob.ID, 300)
-			if rec.Code != http.StatusCreated {
-				t.Fatalf("transfer: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
-			}
-			var transfer db.Transfer
-			if err := json.NewDecoder(rec.Body).Decode(&transfer); err != nil {
-				t.Fatalf("decode transfer: %v", err)
-			}
+			rec := postTransfer("Alice", alice.ID, bob.ID, 300)
+			checkStatus(t, rec, http.StatusCreated)
+			transfer := decode[db.Transfer](t, rec)
 
 			want := tc.plant(t, ledger{alice: alice.ID, bob: bob.ID, transfer: transfer.ID})
 
-			got, err := reconcile(t.Context(), srv.queries)
+			got, err := reconcile(t.Context(), db.New(testPool))
 			if err != nil {
 				t.Fatalf("reconcile: %v", err)
 			}

@@ -1,12 +1,14 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jeffreylim24/equilio/backend/db"
@@ -57,6 +59,20 @@ func checkBalances(t *testing.T, want map[int64]int64) {
 		if acc.Balance != balance {
 			t.Errorf("account %d (%s) balance = %d, want %d", id, acc.Name, acc.Balance, balance)
 		}
+	}
+}
+
+// checkTransfersFrom checks how many transfers an account has sent. Seeding doesn't count: a
+// deposit is sent by the funding account.
+func checkTransfersFrom(t *testing.T, accountID int64, want int) {
+	t.Helper()
+	var n int
+	err := testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers WHERE from_account_id = $1", accountID).Scan(&n)
+	if err != nil {
+		t.Fatalf("count transfers from account %d: %v", accountID, err)
+	}
+	if n != want {
+		t.Errorf("transfers from account %d = %d, want %d", accountID, n, want)
 	}
 }
 
@@ -117,28 +133,98 @@ func failCommits(t *testing.T) {
 		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_fail_commit()`)
 }
 
-// postTransfer sends POST /transfers with a fresh idempotency key, so every call is a new payment.
-// caller is the merchant's name, as given to createAccount.
-func postTransfer(t *testing.T, srv *Server, caller string, from, to, amount int64) *httptest.ResponseRecorder {
-	t.Helper()
-	return postTransferWithKey(t, srv, caller, rand.Text(), from, to, amount)
+// request is one API call. An empty apiKey or idempotencyKey means that header is not sent.
+type request struct {
+	method, path   string
+	apiKey         string
+	idempotencyKey string
+	body           string
 }
 
-// postTransferWithKey sends POST /transfers through the real routes and returns the recorded response.
-func postTransferWithKey(t *testing.T, srv *Server, caller, key string, from, to, amount int64) *httptest.ResponseRecorder {
-	t.Helper()
-	payload, err := json.Marshal(map[string]int64{
-		"from_account_id": from,
-		"to_account_id":   to,
-		"amount":          amount,
-	})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
+// send makes the API call through the real routes and returns the recorded response. It takes no
+// *testing.T, so it is safe to call from any goroutine.
+func send(r request) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(r.method, r.path, strings.NewReader(r.body))
+	if r.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+r.apiKey)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
-	req.Header.Set("Authorization", "Bearer "+caller+"-key")
-	req.Header.Set("Idempotency-Key", key)
+	if r.idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", r.idempotencyKey)
+	}
+	srv := &Server{queries: db.New(testPool), pool: testPool}
 	rec := httptest.NewRecorder()
 	srv.routes().ServeHTTP(rec, req)
 	return rec
+}
+
+// sendAtOnce runs send n times in parallel, passing 0 to n-1, and returns the responses in that
+// order. send must not call t.Fatal, which only works on the test's own goroutine.
+func sendAtOnce(n int, send func(i int) *httptest.ResponseRecorder) []*httptest.ResponseRecorder {
+	recs := make([]*httptest.ResponseRecorder, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		// Each goroutine writes only its own slot, so no mutex is needed.
+		wg.Go(func() { recs[i] = send(i) })
+	}
+	wg.Wait()
+	return recs
+}
+
+// transferBody returns the JSON body of POST /transfers.
+func transferBody(from, to, amount int64) string {
+	return fmt.Sprintf(`{"from_account_id": %d, "to_account_id": %d, "amount": %d}`, from, to, amount)
+}
+
+// postTransfer sends POST /transfers with a fresh idempotency key, so every call is a new payment.
+// caller is the merchant's name, as given to createAccount.
+func postTransfer(caller string, from, to, amount int64) *httptest.ResponseRecorder {
+	return postTransferWithKey(caller, rand.Text(), from, to, amount)
+}
+
+// postTransferWithKey is postTransfer with a chosen idempotency key.
+func postTransferWithKey(caller, key string, from, to, amount int64) *httptest.ResponseRecorder {
+	return send(request{
+		method:         http.MethodPost,
+		path:           "/transfers",
+		apiKey:         caller + "-key",
+		idempotencyKey: key,
+		body:           transferBody(from, to, amount),
+	})
+}
+
+// checkStatus compares the response's status code with want.
+func checkStatus(t *testing.T, rec *httptest.ResponseRecorder, want int) {
+	t.Helper()
+	if rec.Code != want {
+		t.Errorf("status = %d, want %d (body: %s)", rec.Code, want, rec.Body.String())
+	}
+}
+
+// countStatuses returns how many responses have each status code.
+func countStatuses(recs []*httptest.ResponseRecorder) map[int]int {
+	counts := map[int]int{}
+	for _, rec := range recs {
+		counts[rec.Code]++
+	}
+	return counts
+}
+
+// decode reads the response's JSON body as a T.
+func decode[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
+	t.Helper()
+	var v T
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Fatalf("decode body: %v (body: %s)", err, rec.Body.String())
+	}
+	return v
+}
+
+// errorMessage returns the text of an error response and fails the test if there is none.
+func errorMessage(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	msg := decode[map[string]string](t, rec)["error"]
+	if msg == "" {
+		t.Errorf("no error message in body %s", rec.Body.String())
+	}
+	return msg
 }

@@ -1,14 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/jeffreylim24/equilio/backend/db"
@@ -32,37 +30,21 @@ func TestSendJSON(t *testing.T) {
 }
 
 func TestCreateAccount_BlankName(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
-
 	for _, name := range []string{"", " ", "\t", "\n"} {
 		t.Run(fmt.Sprintf("name=%q", name), func(t *testing.T) {
 			resetDB(t)
-			createMerchant(t, "Alice", "alice-key")
+			createMerchant(t, "Alice", "Alice-key")
 
 			// json.Marshal escapes \t and \n; hand-built JSON would be invalid and
 			// get a 400 for the wrong reason.
-			payload, err := json.Marshal(map[string]string{"name": name})
+			body, err := json.Marshal(map[string]string{"name": name})
 			if err != nil {
 				t.Fatalf("marshal: %v", err)
 			}
-			req := httptest.NewRequest(http.MethodPost, "/accounts", bytes.NewReader(payload))
-			req.Header.Set("Authorization", "Bearer alice-key")
-			rec := httptest.NewRecorder()
-			srv.routes().ServeHTTP(rec, req)
+			rec := send(request{method: http.MethodPost, path: "/accounts", apiKey: "Alice-key", body: string(body)})
 
-			if rec.Code != http.StatusBadRequest {
-				t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
-			}
-
-			var got struct {
-				Error string `json:"error"`
-			}
-			if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-				t.Fatalf("decode body: %v (body: %s)", err, rec.Body.String())
-			}
-			if got.Error == "" {
-				t.Errorf("error message is empty, want non-empty")
-			}
+			checkStatus(t, rec, http.StatusBadRequest)
+			errorMessage(t, rec)
 
 			var n int64
 			err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM accounts WHERE NOT is_funding").Scan(&n)
@@ -79,45 +61,25 @@ func TestCreateAccount_BlankName(t *testing.T) {
 // TestCreateAccount_MalformedJSON checks the message too: without the JSON check the name
 // would be empty, which is also a 400 but blames the wrong thing.
 func TestCreateAccount_MalformedJSON(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
-	createMerchant(t, "Alice", "alice-key")
+	createMerchant(t, "Alice", "Alice-key")
 
-	req := httptest.NewRequest(http.MethodPost, "/accounts", strings.NewReader(`{"name": `))
-	req.Header.Set("Authorization", "Bearer alice-key")
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
+	rec := send(request{method: http.MethodPost, path: "/accounts", apiKey: "Alice-key", body: `{"name": `})
 
-	if rec.Code != http.StatusBadRequest {
-		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
-	}
-	if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"invalid JSON body"}`; got != want {
-		t.Errorf("body = %s, want %s", got, want)
+	checkStatus(t, rec, http.StatusBadRequest)
+	if got, want := errorMessage(t, rec), "invalid JSON body"; got != want {
+		t.Errorf("error = %q, want %q", got, want)
 	}
 }
 
 func TestCreateAccount_StartsAtZero(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
-	createMerchant(t, "Alice", "alice-key")
+	createMerchant(t, "Alice", "Alice-key")
 
-	payload, err := json.Marshal(map[string]string{"name": "Alice"})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	req := httptest.NewRequest(http.MethodPost, "/accounts", bytes.NewReader(payload))
-	req.Header.Set("Authorization", "Bearer alice-key")
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
+	rec := send(request{method: http.MethodPost, path: "/accounts", apiKey: "Alice-key", body: `{"name": "Alice"}`})
 
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
-	}
-
-	var got db.Account
-	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-		t.Fatalf("decode body: %v (body: %s)", err, rec.Body.String())
-	}
+	checkStatus(t, rec, http.StatusCreated)
+	got := decode[db.Account](t, rec)
 	if got.ID <= 0 {
 		t.Errorf("id = %d, want > 0", got.ID)
 	}
@@ -129,7 +91,7 @@ func TestCreateAccount_StartsAtZero(t *testing.T) {
 	}
 
 	// The response alone doesn't prove what was stored.
-	stored, err := srv.queries.GetAccountByID(t.Context(), got.ID)
+	stored, err := db.New(testPool).GetAccountByID(t.Context(), got.ID)
 	if err != nil {
 		t.Fatalf("read account %d back: %v", got.ID, err)
 	}
@@ -141,25 +103,20 @@ func TestCreateAccount_StartsAtZero(t *testing.T) {
 // TestCreateAccount_OwnedByCaller sends Bob's key with Alice's merchant ID in the body. The
 // owner must come from the key, or anyone could open accounts in Alice's name.
 func TestCreateAccount_OwnedByCaller(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
-	aliceID := createMerchant(t, "Alice", "alice-key")
-	bobID := createMerchant(t, "Bob", "bob-key")
+	aliceID := createMerchant(t, "Alice", "Alice-key")
+	bobID := createMerchant(t, "Bob", "Bob-key")
 
-	payload, err := json.Marshal(map[string]any{"name": "Savings", "merchant_id": aliceID})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	req := httptest.NewRequest(http.MethodPost, "/accounts", bytes.NewReader(payload))
-	req.Header.Set("Authorization", "Bearer bob-key")
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
+	rec := send(request{
+		method: http.MethodPost,
+		path:   "/accounts",
+		apiKey: "Bob-key",
+		body:   fmt.Sprintf(`{"name": "Savings", "merchant_id": %d}`, aliceID),
+	})
 
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
-	}
+	checkStatus(t, rec, http.StatusCreated)
 	var owner int64
-	err = testPool.QueryRow(t.Context(), "SELECT merchant_id FROM accounts WHERE NOT is_funding").Scan(&owner)
+	err := testPool.QueryRow(t.Context(), "SELECT merchant_id FROM accounts WHERE NOT is_funding").Scan(&owner)
 	if err != nil {
 		t.Fatalf("read owner: %v", err)
 	}
@@ -170,36 +127,24 @@ func TestCreateAccount_OwnedByCaller(t *testing.T) {
 
 // TestCreateAccount_NoAPIKey checks the route itself is behind the API key check.
 func TestCreateAccount_NoAPIKey(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
 
-	req := httptest.NewRequest(http.MethodPost, "/accounts", bytes.NewReader([]byte(`{"name": "Alice"}`)))
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
+	rec := send(request{method: http.MethodPost, path: "/accounts", body: `{"name": "Alice"}`})
 
-	if rec.Code != http.StatusUnauthorized {
-		t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusUnauthorized, rec.Body.String())
-	}
+	checkStatus(t, rec, http.StatusUnauthorized)
 }
 
 // TestGetAccountByID_InvalidID sends IDs that no account can have. They must get a 400, not the
 // 404 of a valid ID that isn't in use.
 func TestGetAccountByID_InvalidID(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
-	createMerchant(t, "Alice", "alice-key")
+	createMerchant(t, "Alice", "Alice-key")
 
 	// The last one is too big for int64.
 	for _, id := range []string{"abc", "0", "-5", "99999999999999999999"} {
 		t.Run(id, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/accounts/"+id, nil)
-			req.Header.Set("Authorization", "Bearer alice-key")
-			rec := httptest.NewRecorder()
-			srv.routes().ServeHTTP(rec, req)
-
-			if rec.Code != http.StatusBadRequest {
-				t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
-			}
+			rec := send(request{method: http.MethodGet, path: "/accounts/" + id, apiKey: "Alice-key"})
+			checkStatus(t, rec, http.StatusBadRequest)
 		})
 	}
 }
@@ -207,63 +152,39 @@ func TestGetAccountByID_InvalidID(t *testing.T) {
 // TestGetAccountByID_NotFound creates a decoy account so that a handler ignoring the
 // ID would return 200 instead of 404.
 func TestGetAccountByID_NotFound(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
-
 	existing := createAccount(t, "Decoy")
 	missing := existing.ID + 1
 
-	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/accounts/%d", missing), nil)
-	req.Header.Set("Authorization", "Bearer Decoy-key")
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
+	rec := send(request{method: http.MethodGet, path: fmt.Sprintf("/accounts/%d", missing), apiKey: "Decoy-key"})
 
-	if rec.Code != http.StatusNotFound {
-		t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusNotFound, rec.Body.String())
-	}
-
-	var got struct {
-		Error string `json:"error"`
-	}
-	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-		t.Fatalf("decode body: %v (body: %s)", err, rec.Body.String())
-	}
-	want := fmt.Sprintf("account %d not found", missing)
-	if got.Error != want {
-		t.Errorf("error = %q, want %q", got.Error, want)
+	checkStatus(t, rec, http.StatusNotFound)
+	if got, want := errorMessage(t, rec), fmt.Sprintf("account %d not found", missing); got != want {
+		t.Errorf("error = %q, want %q", got, want)
 	}
 }
 
 // TestGetAccountByID_OnlyOwner checks that a balance is shown to the account's owner and
 // nobody else.
 func TestGetAccountByID_OnlyOwner(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	fundingID := resetDB(t)
 	alice := createAccount(t, "Alice")
 	createAccount(t, "Mallory")
 
 	for _, tc := range []struct {
 		name       string
-		header     string // Authorization value; "" means the header is not sent
+		apiKey     string // "" means the header is not sent
 		accountID  int64
 		wantStatus int
 	}{
-		{"owner", "Bearer Alice-key", alice.ID, http.StatusOK},
-		{"another merchant", "Bearer Mallory-key", alice.ID, http.StatusForbidden},
-		{"funding account", "Bearer Mallory-key", fundingID, http.StatusForbidden},
+		{"owner", "Alice-key", alice.ID, http.StatusOK},
+		{"another merchant", "Mallory-key", alice.ID, http.StatusForbidden},
+		{"funding account", "Mallory-key", fundingID, http.StatusForbidden},
 		{"no key", "", alice.ID, http.StatusUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/accounts/%d", tc.accountID), nil)
-			if tc.header != "" {
-				req.Header.Set("Authorization", tc.header)
-			}
-			rec := httptest.NewRecorder()
-			srv.routes().ServeHTTP(rec, req)
-
-			if rec.Code != tc.wantStatus {
-				t.Errorf("status = %d, want %d (body: %s)", rec.Code, tc.wantStatus, rec.Body.String())
-			}
+			rec := send(request{method: http.MethodGet, path: fmt.Sprintf("/accounts/%d", tc.accountID), apiKey: tc.apiKey})
+			checkStatus(t, rec, tc.wantStatus)
 		})
 	}
 }
@@ -275,8 +196,7 @@ func TestParseTransferRequest_SmallestValues(t *testing.T) {
 		{FromAccountID: 1, ToAccountID: 2, Amount: 1, IdempotencyKey: "k"},
 		{FromAccountID: 2, ToAccountID: 1, Amount: 1, IdempotencyKey: "k"},
 	} {
-		body := fmt.Sprintf(`{"from_account_id": %d, "to_account_id": %d, "amount": %d}`,
-			want.FromAccountID, want.ToAccountID, want.Amount)
+		body := transferBody(want.FromAccountID, want.ToAccountID, want.Amount)
 		req := httptest.NewRequest(http.MethodPost, "/transfers", strings.NewReader(body))
 		req.Header.Set("Idempotency-Key", want.IdempotencyKey)
 
@@ -293,15 +213,10 @@ func TestParseTransferRequest_SmallestValues(t *testing.T) {
 // TestCreateTransfer_InvalidBody sends bodies that each break exactly one rule, from an
 // account with enough money, so nothing but that rule's check can produce the 400.
 func TestCreateTransfer_InvalidBody(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	fundingID := resetDB(t)
 	alice := createAccount(t, "Alice")
 	bob := createAccount(t, "Bob")
 	seed(t, alice.ID, 100)
-
-	body := func(from, to, amount int64) string {
-		return fmt.Sprintf(`{"from_account_id": %d, "to_account_id": %d, "amount": %d}`, from, to, amount)
-	}
 
 	for _, tc := range []struct {
 		name      string
@@ -310,35 +225,26 @@ func TestCreateTransfer_InvalidBody(t *testing.T) {
 	}{
 		// Undecoded fields are 0, so without the JSON check this would be "invalid ID".
 		{"malformed JSON", `{"from_account_id": `, "invalid JSON body"},
-		{"from ID zero", body(0, bob.ID, 10), ""},
-		{"from ID negative", body(-1, bob.ID, 10), ""},
-		{"to ID zero", body(alice.ID, 0, 10), ""},
-		{"to ID negative", body(alice.ID, -1, 10), ""},
-		{"same account", body(alice.ID, alice.ID, 10), ""},
-		{"amount zero", body(alice.ID, bob.ID, 0), ""},
-		{"amount negative", body(alice.ID, bob.ID, -10), ""},
+		{"from ID zero", transferBody(0, bob.ID, 10), ""},
+		{"from ID negative", transferBody(-1, bob.ID, 10), ""},
+		{"to ID zero", transferBody(alice.ID, 0, 10), ""},
+		{"to ID negative", transferBody(alice.ID, -1, 10), ""},
+		{"same account", transferBody(alice.ID, alice.ID, 10), ""},
+		{"amount zero", transferBody(alice.ID, bob.ID, 0), ""},
+		{"amount negative", transferBody(alice.ID, bob.ID, -10), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader([]byte(tc.body)))
-			req.Header.Set("Authorization", "Bearer Alice-key")
-			req.Header.Set("Idempotency-Key", rand.Text())
-			rec := httptest.NewRecorder()
-			srv.routes().ServeHTTP(rec, req)
+			rec := send(request{
+				method:         http.MethodPost,
+				path:           "/transfers",
+				apiKey:         "Alice-key",
+				idempotencyKey: rand.Text(),
+				body:           tc.body,
+			})
 
-			if rec.Code != http.StatusBadRequest {
-				t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
-			}
-			var got struct {
-				Error string `json:"error"`
-			}
-			if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-				t.Fatalf("decode body: %v (body: %s)", err, rec.Body.String())
-			}
-			if got.Error == "" {
-				t.Errorf("error message is empty, want non-empty")
-			}
-			if tc.wantError != "" && got.Error != tc.wantError {
-				t.Errorf("error = %q, want %q", got.Error, tc.wantError)
+			checkStatus(t, rec, http.StatusBadRequest)
+			if got := errorMessage(t, rec); tc.wantError != "" && got != tc.wantError {
+				t.Errorf("error = %q, want %q", got, tc.wantError)
 			}
 			checkBalances(t, map[int64]int64{fundingID: -100, alice.ID: 100, bob.ID: 0})
 		})
@@ -349,18 +255,15 @@ func TestCreateTransfer_InvalidBody(t *testing.T) {
 // missing ID both below and above the existing one. Locks are taken lowest ID first, so the
 // cases cover both lock orders, and each 404 must name the missing side and ID.
 func TestCreateTransfer_AccountNotFound(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
 
 	gone := createAccount(t, "Gone")
 	existing := createAccount(t, "Existing")
 	// Deleted so there is a missing ID below the existing one; IDs are never reused.
-	if _, err := testPool.Exec(t.Context(), "DELETE FROM accounts WHERE id = $1", gone.ID); err != nil {
-		t.Fatalf("delete account %d: %v", gone.ID, err)
-	}
+	exec(t, "DELETE FROM accounts WHERE id = $1", gone.ID)
 	missingLow, missingHigh := gone.ID, existing.ID+1
 
-	for _, c := range []struct {
+	for _, tc := range []struct {
 		name     string
 		from, to int64
 		want     string
@@ -370,34 +273,12 @@ func TestCreateTransfer_AccountNotFound(t *testing.T) {
 		{"to missing, lower ID", existing.ID, missingLow, fmt.Sprintf("to account %d not found", missingLow)},
 		{"to missing, higher ID", existing.ID, missingHigh, fmt.Sprintf("to account %d not found", missingHigh)},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			payload, err := json.Marshal(map[string]int64{
-				"from_account_id": c.from,
-				"to_account_id":   c.to,
-				"amount":          10,
-			})
-			if err != nil {
-				t.Fatalf("marshal: %v", err)
-			}
+		t.Run(tc.name, func(t *testing.T) {
+			rec := postTransfer("Existing", tc.from, tc.to, 10)
 
-			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
-			req.Header.Set("Authorization", "Bearer Existing-key")
-			req.Header.Set("Idempotency-Key", rand.Text())
-			rec := httptest.NewRecorder()
-			srv.routes().ServeHTTP(rec, req)
-
-			if rec.Code != http.StatusNotFound {
-				t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusNotFound, rec.Body.String())
-			}
-
-			var got struct {
-				Error string `json:"error"`
-			}
-			if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-				t.Fatalf("decode body: %v (body: %s)", err, rec.Body.String())
-			}
-			if got.Error != c.want {
-				t.Errorf("error = %q, want %q", got.Error, c.want)
+			checkStatus(t, rec, http.StatusNotFound)
+			if got := errorMessage(t, rec); got != tc.want {
+				t.Errorf("error = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -406,8 +287,6 @@ func TestCreateTransfer_AccountNotFound(t *testing.T) {
 // TestCreateTransfer_NotOwner has Mallory send to their own account from accounts they don't
 // own. Each must be refused with 403 and move nothing.
 func TestCreateTransfer_NotOwner(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
-
 	for _, victim := range []string{"Alice", "funding"} {
 		t.Run("from "+victim, func(t *testing.T) {
 			fundingID := resetDB(t)
@@ -420,11 +299,9 @@ func TestCreateTransfer_NotOwner(t *testing.T) {
 				from = fundingID
 			}
 			// Less than Alice holds, so only the ownership check can refuse it.
-			rec := postTransfer(t, srv, "Mallory", from, mallory.ID, 300)
+			rec := postTransfer("Mallory", from, mallory.ID, 300)
 
-			if rec.Code != http.StatusForbidden {
-				t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusForbidden, rec.Body.String())
-			}
+			checkStatus(t, rec, http.StatusForbidden)
 			checkBalances(t, map[int64]int64{fundingID: -500, alice.ID: 500, mallory.ID: 0})
 		})
 	}
@@ -433,184 +310,74 @@ func TestCreateTransfer_NotOwner(t *testing.T) {
 // TestCreateTransfer_InsufficientBalance sends more than a normal account holds. It must be
 // refused with 409 and leave both balances and the transfers table unchanged.
 func TestCreateTransfer_InsufficientBalance(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 100)
 
-	sender := createAccount(t, "Sender")
-	receiver := createAccount(t, "Receiver")
+	rec := postTransfer("Alice", alice.ID, bob.ID, 500)
 
-	// Seed through the funding account so the sender's 100 has ledger entries.
-	seed(t, sender.ID, 100)
-
-	rec := postTransfer(t, srv, "Sender", sender.ID, receiver.ID, 500)
-
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusConflict, rec.Body.String())
-	}
-	var got struct {
-		Error string `json:"error"`
-	}
-	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-		t.Fatalf("decode body: %v (body: %s)", err, rec.Body.String())
-	}
-	if got.Error == "" {
-		t.Errorf("error message is empty")
-	}
-
-	for _, c := range []struct {
-		name string
-		id   int64
-		want int64
-	}{
-		{"sender", sender.ID, 100},
-		{"receiver", receiver.ID, 0},
-	} {
-		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
-		if err != nil {
-			t.Fatalf("read %s account: %v", c.name, err)
-		}
-		if acc.Balance != c.want {
-			t.Errorf("%s balance = %d, want %d (unchanged)", c.name, acc.Balance, c.want)
-		}
-	}
-
-	// Only the seed transfer should exist.
-	var n int64
-	if err := testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers").Scan(&n); err != nil {
-		t.Fatalf("count transfers: %v", err)
-	}
-	if n != 1 {
-		t.Errorf("transfers = %d, want 1 (the seed only)", n)
-	}
+	checkStatus(t, rec, http.StatusConflict)
+	errorMessage(t, rec)
+	checkBalances(t, map[int64]int64{alice.ID: 100, bob.ID: 0})
+	checkTransfersFrom(t, alice.ID, 0)
 }
 
 // TestCreateTransfer_WritesBalancedEntries seeds an account from the funding account, then
-// transfers between two merchants. Every transfer must leave two entries, all entries must sum
-// to 0, and each account's entries must add up to its balance.
+// transfers between two merchants. Every transfer must leave two entries, and the entries must
+// add up to each account's balance.
 func TestCreateTransfer_WritesBalancedEntries(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	fundingID := resetDB(t)
-
 	alice := createAccount(t, "Alice")
 	bob := createAccount(t, "Bob")
-
 	seed(t, alice.ID, 1000)
-	if rec := postTransfer(t, srv, "Alice", alice.ID, bob.ID, 300); rec.Code != http.StatusCreated {
-		t.Fatalf("transfer: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
-	}
 
-	var transfers, entries, total int64
-	err := testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers").Scan(&transfers)
-	if err != nil {
-		t.Fatalf("count transfers: %v", err)
-	}
-	// SUM of bigint is numeric, and NULL over zero rows; cast and COALESCE so it scans into int64.
-	err = testPool.QueryRow(t.Context(),
-		"SELECT count(*), COALESCE(SUM(amount), 0)::bigint FROM entries").Scan(&entries, &total)
-	if err != nil {
-		t.Fatalf("count entries: %v", err)
-	}
-	if entries != 2*transfers {
-		t.Errorf("entries = %d, want %d (2 per transfer, %d transfers)", entries, 2*transfers, transfers)
-	}
-	if total != 0 {
-		t.Errorf("sum of all entries = %d, want 0", total)
-	}
+	checkStatus(t, postTransfer("Alice", alice.ID, bob.ID, 300), http.StatusCreated)
 
-	for _, c := range []struct {
-		name string
-		id   int64
-	}{
-		{"funding", fundingID},
-		{"alice", alice.ID},
-		{"bob", bob.ID},
-	} {
-		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
-		if err != nil {
-			t.Fatalf("read %s account: %v", c.name, err)
-		}
-		var sum int64
-		err = testPool.QueryRow(t.Context(),
-			"SELECT COALESCE(SUM(amount), 0)::bigint FROM entries WHERE account_id = $1", c.id).Scan(&sum)
-		if err != nil {
-			t.Fatalf("sum %s entries: %v", c.name, err)
-		}
-		if sum != acc.Balance {
-			t.Errorf("%s: entries sum to %d, balance is %d", c.name, sum, acc.Balance)
-		}
+	var transfers, entries int64
+	err := testPool.QueryRow(t.Context(),
+		"SELECT (SELECT count(*) FROM transfers), (SELECT count(*) FROM entries)").Scan(&transfers, &entries)
+	if err != nil {
+		t.Fatalf("count transfers and entries: %v", err)
 	}
+	if transfers != 2 || entries != 4 {
+		t.Errorf("got %d transfers and %d entries, want 2 and 4 (the seed and Alice's payment)", transfers, entries)
+	}
+	checkBalances(t, map[int64]int64{fundingID: -1000, alice.ID: 700, bob.ID: 300})
+	checkLedgerClean(t)
 }
 
 // TestCreateTransfer_RollsBackWhenLastEntryFails forces the credit entry, the last write of
 // a transfer, to fail. Both balance updates, the transfer row and the debit entry have run by
 // then, and none of them may stick.
 func TestCreateTransfer_RollsBackWhenLastEntryFails(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
-
-	sender := createAccount(t, "Sender")
-	receiver := createAccount(t, "Receiver")
-	seed(t, sender.ID, 100)
-
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 100)
 	blockCredits(t)
 
-	rec := postTransfer(t, srv, "Sender", sender.ID, receiver.ID, 30)
+	rec := postTransfer("Alice", alice.ID, bob.ID, 30)
 
 	// Any other status means the request never reached the writes.
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusInternalServerError, rec.Body.String())
-	}
-
-	for _, c := range []struct {
-		name string
-		id   int64
-		want int64
-	}{
-		{"sender", sender.ID, 100},
-		{"receiver", receiver.ID, 0},
-	} {
-		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
-		if err != nil {
-			t.Fatalf("read %s account: %v", c.name, err)
-		}
-		if acc.Balance != c.want {
-			t.Errorf("%s balance = %d, want %d (unchanged)", c.name, acc.Balance, c.want)
-		}
-	}
-
-	// Only the seed's rows may remain.
-	for _, c := range []struct {
-		table string
-		want  int64
-	}{
-		{"transfers", 1},
-		{"entries", 2},
-	} {
-		var n int64
-		if err := testPool.QueryRow(t.Context(), "SELECT count(*) FROM "+c.table).Scan(&n); err != nil {
-			t.Fatalf("count %s: %v", c.table, err)
-		}
-		if n != c.want {
-			t.Errorf("%s = %d, want %d (the seed only)", c.table, n, c.want)
-		}
-	}
+	checkStatus(t, rec, http.StatusInternalServerError)
+	checkBalances(t, map[int64]int64{alice.ID: 100, bob.ID: 0})
+	// No transfer row also means no debit entry: an entry can't exist without its transfer.
+	checkTransfersFrom(t, alice.ID, 0)
 }
 
 // TestCreateTransfer_CommitFails lets every write succeed and then fails the COMMIT. The
 // response must be a 500: a 201 would tell the merchant that money moved when none did.
 func TestCreateTransfer_CommitFails(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	fundingID := resetDB(t)
 	alice := createAccount(t, "Alice")
 	bob := createAccount(t, "Bob")
 	seed(t, alice.ID, 100)
 	failCommits(t)
 
-	rec := postTransfer(t, srv, "Alice", alice.ID, bob.ID, 30)
+	rec := postTransfer("Alice", alice.ID, bob.ID, 30)
 
-	if rec.Code != http.StatusInternalServerError {
-		t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusInternalServerError, rec.Body.String())
-	}
+	checkStatus(t, rec, http.StatusInternalServerError)
 	checkBalances(t, map[int64]int64{fundingID: -100, alice.ID: 100, bob.ID: 0})
 	checkLedgerClean(t)
 }
@@ -618,159 +385,47 @@ func TestCreateTransfer_CommitFails(t *testing.T) {
 // TestCreateTransfer_ConcurrentWithdrawals sends 50 simultaneous 10-cent transfers from an
 // account holding 100, so exactly 10 can succeed and the other 40 must be refused with 409.
 func TestCreateTransfer_ConcurrentWithdrawals(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
-	fundingID := resetDB(t)
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 100)
 
-	from := createAccount(t, "Sender")
-	to := createAccount(t, "Receiver")
-
-	seed(t, from.ID, 100)
-
-	payload, err := json.Marshal(map[string]int64{
-		"from_account_id": from.ID,
-		"to_account_id":   to.ID,
-		"amount":          10,
+	recs := sendAtOnce(50, func(int) *httptest.ResponseRecorder {
+		return postTransfer("Alice", alice.ID, bob.ID, 10)
 	})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
 
-	codes := make([]int, 50)
-	h := srv.routes()
-	var wg sync.WaitGroup
-	for i := range 50 {
-		wg.Go(func() {
-			// A reader is consumed once read, so each request needs its own.
-			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
-			req.Header.Set("Authorization", "Bearer Sender-key")
-			req.Header.Set("Idempotency-Key", rand.Text())
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-			// Each goroutine writes only its own slot, so no mutex is needed.
-			// t.Fatal is not allowed here (it must run on the test's goroutine);
-			// all checks happen after Wait.
-			codes[i] = rec.Code
-		})
-	}
-	wg.Wait()
-
-	got := map[int]int{}
-	for _, c := range codes {
-		got[c]++
-	}
+	got := countStatuses(recs)
 	if got[http.StatusCreated] != 10 || got[http.StatusConflict] != 40 {
 		t.Errorf("statuses = %v, want 10 x 201, 40 x 409", got)
 	}
-
-	for _, c := range []struct {
-		name string
-		id   int64
-		want int64
-	}{
-		{"from", from.ID, 0},
-		{"to", to.ID, 100},
-	} {
-		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
-		if err != nil {
-			t.Fatalf("read %s account: %v", c.name, err)
-		}
-		if acc.Balance != c.want {
-			t.Errorf("%s balance = %d, want %d", c.name, acc.Balance, c.want)
-		}
-	}
-
-	// Leaves out the seed deposit.
-	var n int64
-	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers WHERE from_account_id <> $1", fundingID).Scan(&n)
-	if err != nil {
-		t.Fatalf("count transfers: %v", err)
-	}
-	if n != 10 {
-		t.Errorf("transfers = %d, want 10", n)
-	}
+	checkBalances(t, map[int64]int64{alice.ID: 0, bob.ID: 100})
+	checkTransfersFrom(t, alice.ID, 10)
 	checkLedgerClean(t)
 }
 
 // TestCreateTransfer_Crossfire sends 50 simultaneous 10-cent transfers between two accounts
-// holding 1000 each, half A→B and half B→A. Neither balance can run short, so every transfer
+// holding 1000 each, half Alice→Bob and half Bob→Alice. Neither balance can run short, so every transfer
 // must succeed and both balances end where they started.
 func TestCreateTransfer_Crossfire(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
-	fundingID := resetDB(t)
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 1000)
+	seed(t, bob.ID, 1000)
 
-	account_A := createAccount(t, "Alice")
-	account_B := createAccount(t, "Bob")
-
-	seed(t, account_A.ID, 1000)
-	seed(t, account_B.ID, 1000)
-
-	// callers[i] owns the from account of bodies[i].
-	callers := []string{"Alice", "Bob"}
-	bodies := make([][]byte, 2)
-	for i, dir := range []struct{ from, to int64 }{
-		{account_A.ID, account_B.ID},
-		{account_B.ID, account_A.ID},
-	} {
-		body, err := json.Marshal(map[string]int64{
-			"from_account_id": dir.from,
-			"to_account_id":   dir.to,
-			"amount":          10,
-		})
-		if err != nil {
-			t.Fatalf("marshal: %v", err)
+	recs := sendAtOnce(50, func(i int) *httptest.ResponseRecorder {
+		if i%2 == 0 {
+			return postTransfer("Alice", alice.ID, bob.ID, 10)
 		}
-		bodies[i] = body
-	}
+		return postTransfer("Bob", bob.ID, alice.ID, 10)
+	})
 
-	codes := make([]int, 50)
-	h := srv.routes()
-	var wg sync.WaitGroup
-	for i := range 50 {
-		wg.Go(func() {
-			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(bodies[i%2]))
-			req.Header.Set("Authorization", "Bearer "+callers[i%2]+"-key")
-			req.Header.Set("Idempotency-Key", rand.Text())
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-			codes[i] = rec.Code
-		})
-	}
-	wg.Wait()
-
-	got := map[int]int{}
-	for _, c := range codes {
-		got[c]++
-	}
-	if got[http.StatusCreated] != 50 {
+	if got := countStatuses(recs); got[http.StatusCreated] != 50 {
 		t.Errorf("statuses = %v, want 50 x 201", got)
 	}
-
-	// Equal transfers each way, so both balances end where they started.
-	for _, c := range []struct {
-		name string
-		id   int64
-	}{
-		{"A", account_A.ID},
-		{"B", account_B.ID},
-	} {
-		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
-		if err != nil {
-			t.Fatalf("read account %s: %v", c.name, err)
-		}
-		if acc.Balance != 1000 {
-			t.Errorf("account %s balance = %d, want 1000", c.name, acc.Balance)
-		}
-	}
-
-	// Leaves out the seed deposits.
-	var n int64
-	err := testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers WHERE from_account_id <> $1", fundingID).Scan(&n)
-	if err != nil {
-		t.Fatalf("count transfers: %v", err)
-	}
-	if n != 50 {
-		t.Errorf("transfers = %d, want 50", n)
-	}
+	checkBalances(t, map[int64]int64{alice.ID: 1000, bob.ID: 1000})
+	checkTransfersFrom(t, alice.ID, 25)
+	checkTransfersFrom(t, bob.ID, 25)
 	checkLedgerClean(t)
 }
 
@@ -778,14 +433,11 @@ func TestCreateTransfer_Crossfire(t *testing.T) {
 // The merchant did nothing wrong, so the answer must be a 500 and not a 4xx, and it must not
 // show the database's error.
 func TestDatabaseFailure_Is500(t *testing.T) {
-	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
 	alice := createAccount(t, "Alice")
 	bob := createAccount(t, "Bob")
 	seed(t, alice.ID, 100)
-	if rec := postTransferWithKey(t, srv, "Alice", "used-key", alice.ID, bob.ID, 10); rec.Code != http.StatusCreated {
-		t.Fatalf("first payment: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
-	}
+	checkStatus(t, postTransferWithKey("Alice", "used-key", alice.ID, bob.ID, 10), http.StatusCreated)
 
 	const (
 		hideAccounts = "ALTER TABLE accounts RENAME TO accounts_hidden"
@@ -793,32 +445,32 @@ func TestDatabaseFailure_Is500(t *testing.T) {
 		hideResponse = "ALTER TABLE idempotency_keys RENAME COLUMN response_status TO status_hidden"
 		showResponse = "ALTER TABLE idempotency_keys RENAME COLUMN status_hidden TO response_status"
 	)
-	transfer := fmt.Sprintf(`{"from_account_id": %d, "to_account_id": %d, "amount": 10}`, alice.ID, bob.ID)
 
 	for _, tc := range []struct {
 		name                string
 		breakSQL, repairSQL string
-		method, path        string
-		body, key           string
+		send                func() *httptest.ResponseRecorder
 	}{
-		{"create account", hideAccounts, showAccounts, http.MethodPost, "/accounts", `{"name": "Savings"}`, ""},
-		{"read account", hideAccounts, showAccounts, http.MethodGet, fmt.Sprintf("/accounts/%d", alice.ID), "", ""},
-		{"lock accounts", hideAccounts, showAccounts, http.MethodPost, "/transfers", transfer, "new-key"},
+		{"create account", hideAccounts, showAccounts, func() *httptest.ResponseRecorder {
+			return send(request{method: http.MethodPost, path: "/accounts", apiKey: "Alice-key", body: `{"name": "Savings"}`})
+		}},
+		{"read account", hideAccounts, showAccounts, func() *httptest.ResponseRecorder {
+			return send(request{method: http.MethodGet, path: fmt.Sprintf("/accounts/%d", alice.ID), apiKey: "Alice-key"})
+		}},
+		{"lock accounts", hideAccounts, showAccounts, func() *httptest.ResponseRecorder {
+			return postTransfer("Alice", alice.ID, bob.ID, 10)
+		}},
 		// Claiming the key still works; only reading the saved response fails.
-		{"replay response", hideResponse, showResponse, http.MethodPost, "/transfers", transfer, "used-key"},
+		{"replay response", hideResponse, showResponse, func() *httptest.ResponseRecorder {
+			return postTransferWithKey("Alice", "used-key", alice.ID, bob.ID, 10)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			injectFault(t, tc.breakSQL, tc.repairSQL)
 
-			req := httptest.NewRequest(tc.method, tc.path, bytes.NewReader([]byte(tc.body)))
-			req.Header.Set("Authorization", "Bearer Alice-key")
-			req.Header.Set("Idempotency-Key", tc.key)
-			rec := httptest.NewRecorder()
-			srv.routes().ServeHTTP(rec, req)
+			rec := tc.send()
 
-			if rec.Code != http.StatusInternalServerError {
-				t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusInternalServerError, rec.Body.String())
-			}
+			checkStatus(t, rec, http.StatusInternalServerError)
 			// The exact body, because anything more could be the database's error.
 			if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"internal error"}`; got != want {
 				t.Errorf("body = %s, want %s", got, want)
