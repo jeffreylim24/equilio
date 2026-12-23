@@ -5,3 +5,7 @@
 
 # Backend build file
 backend/backend
+
+# Output of the code quality tools (crapper, dryer, mutator)
+.metrics/
+target/
