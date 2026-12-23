@@ -271,6 +271,61 @@ func TestGetAccountByID_OnlyOwner(t *testing.T) {
 	}
 }
 
+// TestCreateTransfer_InvalidBody sends bodies that each break exactly one rule, from an
+// account with enough money, so nothing but that rule's check can produce the 400.
+func TestCreateTransfer_InvalidBody(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 100)
+
+	body := func(from, to, amount int64) string {
+		return fmt.Sprintf(`{"from_account_id": %d, "to_account_id": %d, "amount": %d}`, from, to, amount)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantError string // set only where another check would also answer 400
+	}{
+		// Undecoded fields are 0, so without the JSON check this would be "invalid ID".
+		{"malformed JSON", `{"from_account_id": `, "invalid JSON body"},
+		{"from ID zero", body(0, bob.ID, 10), ""},
+		{"from ID negative", body(-1, bob.ID, 10), ""},
+		{"to ID zero", body(alice.ID, 0, 10), ""},
+		{"to ID negative", body(alice.ID, -1, 10), ""},
+		{"same account", body(alice.ID, alice.ID, 10), ""},
+		{"amount zero", body(alice.ID, bob.ID, 0), ""},
+		{"amount negative", body(alice.ID, bob.ID, -10), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader([]byte(tc.body)))
+			req.Header.Set("Authorization", "Bearer Alice-key")
+			req.Header.Set("Idempotency-Key", rand.Text())
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
+			}
+			var got struct {
+				Error string `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+				t.Fatalf("decode body: %v (body: %s)", err, rec.Body.String())
+			}
+			if got.Error == "" {
+				t.Errorf("error message is empty, want non-empty")
+			}
+			if tc.wantError != "" && got.Error != tc.wantError {
+				t.Errorf("error = %q, want %q", got.Error, tc.wantError)
+			}
+			checkBalances(t, map[int64]int64{fundingID: -100, alice.ID: 100, bob.ID: 0})
+		})
+	}
+}
+
 // TestCreateTransfer_AccountNotFound sends transfers where either side is missing, with the
 // missing ID both below and above the existing one. Locks are taken lowest ID first, so the
 // cases cover both lock orders, and each 404 must name the missing side and ID.
