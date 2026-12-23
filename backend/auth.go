@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jeffreylim24/equilio/backend/db"
 )
 
 // merchantHandler is an HTTP handler that also receives the ID of the merchant calling it.
@@ -38,4 +39,10 @@ func (s *Server) requireMerchant(next merchantHandler) http.HandlerFunc {
 
 		next(w, r, merchantID)
 	}
+}
+
+// isOwnedBy reports whether the merchant owns the account. The funding account has no owner:
+// its MerchantID is not Valid, and its Int64 would read as 0.
+func isOwnedBy(account db.Account, merchantID int64) bool {
+	return account.MerchantID.Valid && account.MerchantID.Int64 == merchantID
 }

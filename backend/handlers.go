@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jeffreylim24/equilio/backend/db"
 )
@@ -99,12 +98,44 @@ func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request, me
 		sendInternalError(w, "get account by ID", err)
 		return
 	}
-	if !account.MerchantID.Valid || account.MerchantID.Int64 != merchantID {
+	if !isOwnedBy(account, merchantID) {
 		sendError(w, http.StatusForbidden, "account belongs to another merchant")
 		return
 	}
 
 	sendJSON(w, http.StatusOK, account)
+}
+
+// transferRequest is the validated input of POST /transfers.
+type transferRequest struct {
+	FromAccountID  int64  `json:"from_account_id"`
+	ToAccountID    int64  `json:"to_account_id"`
+	Amount         int64  `json:"amount"`
+	IdempotencyKey string `json:"-"` // from the header, so not part of the body
+}
+
+// parseTransferRequest reads and validates the body and the Idempotency-Key header. Its
+// errors are the client's fault, and their text is safe to send back.
+func parseTransferRequest(r *http.Request) (transferRequest, error) {
+	var req transferRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		return req, errors.New("invalid JSON body")
+	}
+	if req.FromAccountID <= 0 || req.ToAccountID <= 0 {
+		return req, errors.New("invalid ID")
+	}
+	if req.FromAccountID == req.ToAccountID {
+		return req, errors.New("cannot transfer to the same account")
+	}
+	if req.Amount <= 0 {
+		return req, errors.New("invalid amount")
+	}
+
+	req.IdempotencyKey = r.Header.Get("Idempotency-Key")
+	if req.IdempotencyKey == "" {
+		return req, errors.New("missing Idempotency-Key header")
+	}
+	return req, nil
 }
 
 // handleCreateTransfer handles POST /transfers: it moves amount cents between two
@@ -123,37 +154,9 @@ func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request, me
 //   - 409: insufficient balance
 //   - 422: key already used with a different body
 func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, merchantID int64) {
-	var req struct {
-		FromAccountID int64 `json:"from_account_id"`
-		ToAccountID   int64 `json:"to_account_id"`
-		Amount        int64 `json:"amount"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		sendError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if req.FromAccountID <= 0 || req.ToAccountID <= 0 {
-		sendError(w, http.StatusBadRequest, "invalid ID")
-		return
-	}
-	if req.FromAccountID == req.ToAccountID {
-		sendError(w, http.StatusBadRequest, "cannot transfer to the same account")
-		return
-	}
-	if req.Amount <= 0 {
-		sendError(w, http.StatusBadRequest, "invalid amount")
-		return
-	}
-
-	idempotencyKey := r.Header.Get("Idempotency-Key")
-	if idempotencyKey == "" {
-		sendError(w, http.StatusBadRequest, "missing Idempotency-Key header")
-		return
-	}
-	requestBodyJSON, err := json.Marshal(req)
+	req, err := parseTransferRequest(r)
 	if err != nil {
-		sendInternalError(w, "marshal request", err)
+		sendError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -165,31 +168,13 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, me
 	defer tx.Rollback(r.Context())
 	qtx := s.queries.WithTx(tx)
 
-	rowsAffected, err := qtx.ClaimIdempotencyKey(r.Context(), db.ClaimIdempotencyKeyParams{
-		MerchantID:     merchantID,
-		IdempotencyKey: idempotencyKey,
-		RequestBody:    requestBodyJSON,
-	})
+	claimed, err := claimKey(r.Context(), qtx, merchantID, req.IdempotencyKey, req)
 	if err != nil {
-		sendInternalError(w, "claim idempotency key", err)
+		sendInternalError(w, "create transfer", err)
 		return
 	}
-	if rowsAffected == 0 {
-		// Idempotency Key is already claimed
-		storedResponse, err := qtx.GetStoredResponse(r.Context(), db.GetStoredResponseParams{
-			MerchantID:     merchantID,
-			RequestBody:    requestBodyJSON,
-			IdempotencyKey: idempotencyKey,
-		})
-		if err != nil {
-			sendInternalError(w, "get stored response", err)
-			return
-		}
-		if !storedResponse.SameBody {
-			sendError(w, http.StatusUnprocessableEntity, "different request body with same idempotency key")
-			return
-		}
-		sendJSON(w, int(storedResponse.ResponseStatus.Int32), json.RawMessage(storedResponse.ResponseBody))
+	if !claimed {
+		replayResponse(w, r, qtx, merchantID, req.IdempotencyKey, req)
 		return
 	}
 
@@ -201,13 +186,12 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, me
 		return
 	}
 	if err != nil {
-		sendInternalError(w, "lock accounts", err)
+		sendInternalError(w, "create transfer", err)
 		return
 	}
 
 	// Before the balance check, so a 409 can't be used to probe someone else's balance.
-	// Valid is false for the funding account, which has no owner; its Int64 would read as 0.
-	if !fromAccount.MerchantID.Valid || fromAccount.MerchantID.Int64 != merchantID {
+	if !isOwnedBy(fromAccount, merchantID) {
 		sendError(w, http.StatusForbidden, "from account belongs to another merchant")
 		return
 	}
@@ -218,27 +202,15 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, me
 
 	transfer, err := moveMoney(r.Context(), qtx, req.FromAccountID, req.ToAccountID, req.Amount)
 	if err != nil {
-		sendInternalError(w, "move money", err)
+		sendInternalError(w, "create transfer", err)
+		return
+	}
+	if err := saveResponse(r.Context(), qtx, merchantID, req.IdempotencyKey, http.StatusCreated, transfer); err != nil {
+		sendInternalError(w, "create transfer", err)
 		return
 	}
 
-	transferJSON, err := json.Marshal(transfer)
-	if err != nil {
-		sendInternalError(w, "marshal transfer", err)
-		return
-	}
-
-	err = qtx.SetResponse(r.Context(), db.SetResponseParams{
-		MerchantID:     merchantID,
-		ResponseStatus: pgtype.Int4{Int32: http.StatusCreated, Valid: true},
-		ResponseBody:   transferJSON,
-		IdempotencyKey: idempotencyKey,
-	})
-	if err != nil {
-		sendInternalError(w, "set response", err)
-		return
-	}
-
+	// Committed before responding, so a 201 always means the money moved.
 	if err := tx.Commit(r.Context()); err != nil {
 		sendInternalError(w, "commit", err)
 		return
