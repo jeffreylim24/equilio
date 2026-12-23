@@ -50,6 +50,18 @@ func checkBalances(t *testing.T, want map[int64]int64) {
 	}
 }
 
+// checkLedgerClean runs the reconciler and fails the test if it finds anything wrong.
+func checkLedgerClean(t *testing.T) {
+	t.Helper()
+	report, err := reconcile(t.Context(), db.New(testPool))
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if !report.Clean() {
+		t.Errorf("reconciler report = %+v, want clean", report)
+	}
+}
+
 // postTransfer sends POST /transfers with a fresh idempotency key, so every call is a new payment.
 // caller is the merchant's name, as given to createAccount.
 func postTransfer(t *testing.T, srv *Server, caller string, from, to, amount int64) *httptest.ResponseRecorder {
@@ -595,16 +607,12 @@ func TestCreateTransfer_RollsBackWhenLastEntryFails(t *testing.T) {
 // account holding 100, so exactly 10 can succeed and the other 40 must be refused with 409.
 func TestCreateTransfer_ConcurrentWithdrawals(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
-	resetDB(t)
+	fundingID := resetDB(t)
 
 	from := createAccount(t, "Sender")
 	to := createAccount(t, "Receiver")
 
-	// The API can't add money, so seed it directly.
-	_, err := testPool.Exec(t.Context(), "UPDATE accounts SET balance = $1 WHERE id = $2", 100, from.ID)
-	if err != nil {
-		t.Fatalf("seed account %d: %v", from.ID, err)
-	}
+	seed(t, from.ID, 100)
 
 	payload, err := json.Marshal(map[string]int64{
 		"from_account_id": from.ID,
@@ -659,14 +667,16 @@ func TestCreateTransfer_ConcurrentWithdrawals(t *testing.T) {
 		}
 	}
 
+	// Leaves out the seed deposit.
 	var n int64
-	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers").Scan(&n)
+	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers WHERE from_account_id <> $1", fundingID).Scan(&n)
 	if err != nil {
 		t.Fatalf("count transfers: %v", err)
 	}
 	if n != 10 {
 		t.Errorf("transfers = %d, want 10", n)
 	}
+	checkLedgerClean(t)
 }
 
 // TestCreateTransfer_SameKeyConcurrent sends the same transfer 50 times at once with one
@@ -924,20 +934,13 @@ func TestCreateTransfer_MissingKey(t *testing.T) {
 // must succeed and both balances end where they started.
 func TestCreateTransfer_Crossfire(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
-	resetDB(t)
+	fundingID := resetDB(t)
 
 	account_A := createAccount(t, "Alice")
 	account_B := createAccount(t, "Bob")
 
-	// The API can't add money, so seed it directly.
-	_, err := testPool.Exec(t.Context(), "UPDATE accounts SET balance = $1 WHERE id = $2", 1000, account_A.ID)
-	if err != nil {
-		t.Fatalf("seed account %d: %v", account_A.ID, err)
-	}
-	_, err = testPool.Exec(t.Context(), "UPDATE accounts SET balance = $1 WHERE id = $2", 1000, account_B.ID)
-	if err != nil {
-		t.Fatalf("seed account %d: %v", account_B.ID, err)
-	}
+	seed(t, account_A.ID, 1000)
+	seed(t, account_B.ID, 1000)
 
 	// callers[i] owns the from account of bodies[i].
 	callers := []string{"Alice", "Bob"}
@@ -946,7 +949,7 @@ func TestCreateTransfer_Crossfire(t *testing.T) {
 		{account_A.ID, account_B.ID},
 		{account_B.ID, account_A.ID},
 	} {
-		bodies[i], err = json.Marshal(map[string]int64{
+		body, err := json.Marshal(map[string]int64{
 			"from_account_id": dir.from,
 			"to_account_id":   dir.to,
 			"amount":          10,
@@ -954,6 +957,7 @@ func TestCreateTransfer_Crossfire(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal: %v", err)
 		}
+		bodies[i] = body
 	}
 
 	codes := make([]int, 50)
@@ -996,12 +1000,14 @@ func TestCreateTransfer_Crossfire(t *testing.T) {
 		}
 	}
 
+	// Leaves out the seed deposits.
 	var n int64
-	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers").Scan(&n)
+	err := testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers WHERE from_account_id <> $1", fundingID).Scan(&n)
 	if err != nil {
 		t.Fatalf("count transfers: %v", err)
 	}
 	if n != 50 {
 		t.Errorf("transfers = %d, want 50", n)
 	}
+	checkLedgerClean(t)
 }

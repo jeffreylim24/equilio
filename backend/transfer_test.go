@@ -3,8 +3,6 @@ package main
 import (
 	"errors"
 	"testing"
-
-	"github.com/jeffreylim24/equilio/backend/db"
 )
 
 // TestDeposit checks that a deposit is a normal ledger transfer: the funding account goes
@@ -18,13 +16,7 @@ func TestDeposit(t *testing.T) {
 	}
 
 	checkBalances(t, map[int64]int64{fundingID: -500, alice.ID: 500})
-	report, err := reconcile(t.Context(), db.New(testPool))
-	if err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	if !report.Clean() {
-		t.Errorf("report = %+v, want clean", report)
-	}
+	checkLedgerClean(t)
 }
 
 func TestDeposit_AccountNotFound(t *testing.T) {
