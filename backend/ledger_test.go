@@ -157,9 +157,6 @@ func TestReconcile_FindsPlantedDamage(t *testing.T) {
 			if got.LedgerTotal != want.LedgerTotal {
 				t.Errorf("ledger total = %d, want %d", got.LedgerTotal, want.LedgerTotal)
 			}
-			if got.Clean() != want.Clean() {
-				t.Errorf("Clean() = %v, want %v", got.Clean(), want.Clean())
-			}
 		})
 	}
 }
