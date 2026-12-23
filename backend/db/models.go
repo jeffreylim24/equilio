@@ -23,6 +23,14 @@ type Entry struct {
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
 
+type IdempotencyKey struct {
+	IdempotencyKey string             `json:"idempotency_key"`
+	RequestBody    []byte             `json:"request_body"`
+	ResponseStatus pgtype.Int4        `json:"response_status"`
+	ResponseBody   []byte             `json:"response_body"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
 type Transfer struct {
 	ID            int64              `json:"id"`
 	FromAccountID int64              `json:"from_account_id"`
