@@ -25,6 +25,7 @@ type Entry struct {
 }
 
 type IdempotencyKey struct {
+	MerchantID     int64              `json:"merchant_id"`
 	IdempotencyKey string             `json:"idempotency_key"`
 	RequestBody    []byte             `json:"request_body"`
 	ResponseStatus pgtype.Int4        `json:"response_status"`

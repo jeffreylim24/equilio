@@ -102,7 +102,8 @@ func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request) {
 // {"from_account_id": 1, "to_account_id": 2, "amount": 500}.
 //
 // The Idempotency-Key header is required. A retry with the same key and body gets the
-// original response without moving money again.
+// original response without moving money again. Keys are per merchant, so two merchants can
+// use the same one.
 //
 // Errors:
 //   - 400: bad input or missing key
@@ -155,6 +156,7 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, me
 	qtx := s.queries.WithTx(tx)
 
 	rowsAffected, err := qtx.ClaimIdempotencyKey(r.Context(), db.ClaimIdempotencyKeyParams{
+		MerchantID:     merchantID,
 		IdempotencyKey: idempotencyKey,
 		RequestBody:    requestBodyJSON,
 	})
@@ -165,6 +167,7 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, me
 	if rowsAffected == 0 {
 		// Idempotency Key is already claimed
 		storedResponse, err := qtx.GetStoredResponse(r.Context(), db.GetStoredResponseParams{
+			MerchantID:     merchantID,
 			RequestBody:    requestBodyJSON,
 			IdempotencyKey: idempotencyKey,
 		})
@@ -216,6 +219,7 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, me
 	}
 
 	err = qtx.SetResponse(r.Context(), db.SetResponseParams{
+		MerchantID:     merchantID,
 		ResponseStatus: pgtype.Int4{Int32: http.StatusCreated, Valid: true},
 		ResponseBody:   transferJSON,
 		IdempotencyKey: idempotencyKey,

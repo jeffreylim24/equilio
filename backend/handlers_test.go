@@ -710,6 +710,43 @@ func TestCreateTransfer_SameKeyDifferentBody(t *testing.T) {
 	}
 }
 
+// TestCreateTransfer_SameKeyDifferentMerchants has Alice and Bob both use the key "order-1".
+// Both must pay, and each one's retry must get their own transfer back.
+func TestCreateTransfer_SameKeyDifferentMerchants(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	shop := createAccount(t, "Shop")
+	seed(t, alice.ID, 100)
+	seed(t, bob.ID, 100)
+
+	pay := func(caller string, from, amount int64) db.Transfer {
+		t.Helper()
+		rec := postTransferWithKey(t, srv, caller, "order-1", from, shop.ID, amount)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("%s: status = %d, want %d (body: %s)", caller, rec.Code, http.StatusCreated, rec.Body.String())
+		}
+		var transfer db.Transfer
+		if err := json.NewDecoder(rec.Body).Decode(&transfer); err != nil {
+			t.Fatalf("%s: decode transfer: %v", caller, err)
+		}
+		return transfer
+	}
+
+	alicePaid := pay("Alice", alice.ID, 10)
+	bobPaid := pay("Bob", bob.ID, 30)
+
+	// Both retries come after both payments, so mixed-up saved responses would show.
+	if got := pay("Alice", alice.ID, 10); got.ID != alicePaid.ID {
+		t.Errorf("Alice's retry returned transfer %d, want %d", got.ID, alicePaid.ID)
+	}
+	if got := pay("Bob", bob.ID, 30); got.ID != bobPaid.ID {
+		t.Errorf("Bob's retry returned transfer %d, want %d", got.ID, bobPaid.ID)
+	}
+	checkBalances(t, map[int64]int64{fundingID: -200, alice.ID: 90, bob.ID: 70, shop.ID: 40})
+}
+
 // TestCreateTransfer_FailedTransferFreesKey retries a refused transfer with the same key after
 // a top-up. The refusal must not use up the key, so the retry goes through as a new attempt.
 func TestCreateTransfer_FailedTransferFreesKey(t *testing.T) {

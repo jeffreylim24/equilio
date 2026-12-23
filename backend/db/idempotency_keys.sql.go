@@ -12,18 +12,19 @@ import (
 )
 
 const claimIdempotencyKey = `-- name: ClaimIdempotencyKey :execrows
-INSERT INTO idempotency_keys (idempotency_key, request_body)
-VALUES ($1, $2)
-ON CONFLICT (idempotency_key) DO NOTHING
+INSERT INTO idempotency_keys (merchant_id, idempotency_key, request_body)
+VALUES ($1, $2, $3)
+ON CONFLICT (merchant_id, idempotency_key) DO NOTHING
 `
 
 type ClaimIdempotencyKeyParams struct {
+	MerchantID     int64  `json:"merchant_id"`
 	IdempotencyKey string `json:"idempotency_key"`
 	RequestBody    []byte `json:"request_body"`
 }
 
 func (q *Queries) ClaimIdempotencyKey(ctx context.Context, arg ClaimIdempotencyKeyParams) (int64, error) {
-	result, err := q.db.Exec(ctx, claimIdempotencyKey, arg.IdempotencyKey, arg.RequestBody)
+	result, err := q.db.Exec(ctx, claimIdempotencyKey, arg.MerchantID, arg.IdempotencyKey, arg.RequestBody)
 	if err != nil {
 		return 0, err
 	}
@@ -33,11 +34,12 @@ func (q *Queries) ClaimIdempotencyKey(ctx context.Context, arg ClaimIdempotencyK
 const getStoredResponse = `-- name: GetStoredResponse :one
 SELECT response_status, response_body, (request_body = $1)::boolean AS same_body
 FROM idempotency_keys
-WHERE idempotency_key = $2
+WHERE merchant_id = $2 AND idempotency_key = $3
 `
 
 type GetStoredResponseParams struct {
 	RequestBody    []byte `json:"request_body"`
+	MerchantID     int64  `json:"merchant_id"`
 	IdempotencyKey string `json:"idempotency_key"`
 }
 
@@ -48,7 +50,7 @@ type GetStoredResponseRow struct {
 }
 
 func (q *Queries) GetStoredResponse(ctx context.Context, arg GetStoredResponseParams) (GetStoredResponseRow, error) {
-	row := q.db.QueryRow(ctx, getStoredResponse, arg.RequestBody, arg.IdempotencyKey)
+	row := q.db.QueryRow(ctx, getStoredResponse, arg.RequestBody, arg.MerchantID, arg.IdempotencyKey)
 	var i GetStoredResponseRow
 	err := row.Scan(&i.ResponseStatus, &i.ResponseBody, &i.SameBody)
 	return i, err
@@ -57,16 +59,22 @@ func (q *Queries) GetStoredResponse(ctx context.Context, arg GetStoredResponsePa
 const setResponse = `-- name: SetResponse :exec
 UPDATE idempotency_keys
 SET response_status = $1, response_body = $2
-WHERE idempotency_key = $3
+WHERE merchant_id = $3 AND idempotency_key = $4
 `
 
 type SetResponseParams struct {
 	ResponseStatus pgtype.Int4 `json:"response_status"`
 	ResponseBody   []byte      `json:"response_body"`
+	MerchantID     int64       `json:"merchant_id"`
 	IdempotencyKey string      `json:"idempotency_key"`
 }
 
 func (q *Queries) SetResponse(ctx context.Context, arg SetResponseParams) error {
-	_, err := q.db.Exec(ctx, setResponse, arg.ResponseStatus, arg.ResponseBody, arg.IdempotencyKey)
+	_, err := q.db.Exec(ctx, setResponse,
+		arg.ResponseStatus,
+		arg.ResponseBody,
+		arg.MerchantID,
+		arg.IdempotencyKey,
+	)
 	return err
 }
