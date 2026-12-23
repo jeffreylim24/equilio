@@ -31,6 +31,13 @@ type IdempotencyKey struct {
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 }
 
+type Merchant struct {
+	ID         int64              `json:"id"`
+	Name       string             `json:"name"`
+	ApiKeyHash []byte             `json:"api_key_hash"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
 type Transfer struct {
 	ID            int64              `json:"id"`
 	FromAccountID int64              `json:"from_account_id"`
