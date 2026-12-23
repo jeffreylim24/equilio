@@ -543,6 +543,99 @@ func TestCreateTransfer_ConcurrentWithdrawals(t *testing.T) {
 	}
 }
 
+// TestCreateTransfer_SameKeyConcurrent sends the same transfer 50 times at once with one
+// idempotency key. The money must move once, and every response must describe that transfer.
+func TestCreateTransfer_SameKeyConcurrent(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	fundingID := resetDB(t)
+
+	alice, err := srv.queries.CreateAccount(t.Context(), "Alice")
+	if err != nil {
+		t.Fatalf("create Alice account: %v", err)
+	}
+	bob, err := srv.queries.CreateAccount(t.Context(), "Bob")
+	if err != nil {
+		t.Fatalf("create Bob account: %v", err)
+	}
+	if rec := postTransfer(t, srv, fundingID, alice.ID, 100); rec.Code != http.StatusCreated {
+		t.Fatalf("seed Alice: status = %d, body %s", rec.Code, rec.Body)
+	}
+
+	payload, err := json.Marshal(map[string]int64{
+		"from_account_id": alice.ID,
+		"to_account_id":   bob.ID,
+		"amount":          10,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	key := rand.Text()
+	codes := make([]int, 50)
+	results := make([][]byte, 50)
+	h := srv.routes()
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Go(func() {
+			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+			req.Header.Set("Idempotency-Key", key)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			codes[i] = rec.Code
+			results[i] = rec.Body.Bytes()
+		})
+	}
+	wg.Wait()
+
+	statuses := map[int]int{}
+	for _, c := range codes {
+		statuses[c]++
+	}
+	if statuses[http.StatusCreated] != 50 {
+		t.Errorf("statuses = %v, want 50 x 201", statuses)
+	}
+
+	// Compare IDs, not bytes: jsonb may reorder the fields of a stored response.
+	ids := map[int64]int{}
+	for i, body := range results {
+		var transfer db.Transfer
+		if err := json.Unmarshal(body, &transfer); err != nil {
+			t.Fatalf("decode response %d (%s): %v", i, body, err)
+		}
+		ids[transfer.ID]++
+	}
+	if len(ids) != 1 || ids[0] != 0 {
+		t.Errorf("responses per transfer ID = %v, want one non-zero ID for all 50", ids)
+	}
+
+	for _, c := range []struct {
+		name string
+		id   int64
+		want int64
+	}{
+		{"Alice", alice.ID, 90},
+		{"Bob", bob.ID, 10},
+	} {
+		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
+		if err != nil {
+			t.Fatalf("read %s account: %v", c.name, err)
+		}
+		if acc.Balance != c.want {
+			t.Errorf("%s balance = %d, want %d", c.name, acc.Balance, c.want)
+		}
+	}
+
+	// Only Alice's transfers: the seed is a transfer too.
+	var n int64
+	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers WHERE from_account_id = $1", alice.ID).Scan(&n)
+	if err != nil {
+		t.Fatalf("count transfers: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("transfers from Alice = %d, want 1", n)
+	}
+}
+
 // TestCreateTransfer_Crossfire sends 50 simultaneous 10-cent transfers between two accounts
 // holding 1000 each, half A→B and half B→A. Neither balance can run short, so every transfer
 // must succeed and both balances end where they started.
