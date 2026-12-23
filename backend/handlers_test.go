@@ -695,6 +695,59 @@ func TestCreateTransfer_SameKeyDifferentBody(t *testing.T) {
 	}
 }
 
+// TestCreateTransfer_FailedTransferFreesKey retries a refused transfer with the same key after
+// a top-up. The refusal must not use up the key, so the retry goes through as a new attempt.
+func TestCreateTransfer_FailedTransferFreesKey(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	fundingID := resetDB(t)
+
+	alice, err := srv.queries.CreateAccount(t.Context(), "Alice")
+	if err != nil {
+		t.Fatalf("create Alice account: %v", err)
+	}
+	bob, err := srv.queries.CreateAccount(t.Context(), "Bob")
+	if err != nil {
+		t.Fatalf("create Bob account: %v", err)
+	}
+
+	key := rand.Text()
+	if rec := postTransferWithKey(t, srv, key, alice.ID, bob.ID, 10); rec.Code != http.StatusConflict {
+		t.Fatalf("before top-up: status = %d, want 409, body %s", rec.Code, rec.Body)
+	}
+	if rec := postTransfer(t, srv, fundingID, alice.ID, 100); rec.Code != http.StatusCreated {
+		t.Fatalf("top up Alice: status = %d, want 201, body %s", rec.Code, rec.Body)
+	}
+	if rec := postTransferWithKey(t, srv, key, alice.ID, bob.ID, 10); rec.Code != http.StatusCreated {
+		t.Errorf("after top-up: status = %d, want 201, body %s", rec.Code, rec.Body)
+	}
+
+	for _, c := range []struct {
+		name string
+		id   int64
+		want int64
+	}{
+		{"Alice", alice.ID, 90},
+		{"Bob", bob.ID, 10},
+	} {
+		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
+		if err != nil {
+			t.Fatalf("read %s account: %v", c.name, err)
+		}
+		if acc.Balance != c.want {
+			t.Errorf("%s balance = %d, want %d", c.name, acc.Balance, c.want)
+		}
+	}
+
+	var n int64
+	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers WHERE from_account_id = $1", alice.ID).Scan(&n)
+	if err != nil {
+		t.Fatalf("count transfers: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("transfers from Alice = %d, want 1", n)
+	}
+}
+
 // TestCreateTransfer_Crossfire sends 50 simultaneous 10-cent transfers between two accounts
 // holding 1000 each, half A→B and half B→A. Neither balance can run short, so every transfer
 // must succeed and both balances end where they started.
