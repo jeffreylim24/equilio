@@ -7,7 +7,7 @@ import "net/http"
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /accounts", s.requireMerchant(s.handleCreateAccount))
-	mux.HandleFunc("GET /accounts/{id}", s.handleGetAccountByID)
+	mux.HandleFunc("GET /accounts/{id}", s.requireMerchant(s.handleGetAccountByID))
 	mux.HandleFunc("POST /transfers", s.requireMerchant(s.handleCreateTransfer))
 	return mux
 }

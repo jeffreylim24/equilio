@@ -217,6 +217,7 @@ func TestGetAccountByID_NotFound(t *testing.T) {
 	missing := existing.ID + 1
 
 	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/accounts/%d", missing), nil)
+	req.Header.Set("Authorization", "Bearer Decoy-key")
 	rec := httptest.NewRecorder()
 	srv.routes().ServeHTTP(rec, req)
 
@@ -233,6 +234,40 @@ func TestGetAccountByID_NotFound(t *testing.T) {
 	want := fmt.Sprintf("account %d not found", missing)
 	if got.Error != want {
 		t.Errorf("error = %q, want %q", got.Error, want)
+	}
+}
+
+// TestGetAccountByID_OnlyOwner checks that a balance is shown to the account's owner and
+// nobody else.
+func TestGetAccountByID_OnlyOwner(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	createAccount(t, "Mallory")
+
+	for _, tc := range []struct {
+		name       string
+		header     string // Authorization value; "" means the header is not sent
+		accountID  int64
+		wantStatus int
+	}{
+		{"owner", "Bearer Alice-key", alice.ID, http.StatusOK},
+		{"another merchant", "Bearer Mallory-key", alice.ID, http.StatusForbidden},
+		{"funding account", "Bearer Mallory-key", fundingID, http.StatusForbidden},
+		{"no key", "", alice.ID, http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/accounts/%d", tc.accountID), nil)
+			if tc.header != "" {
+				req.Header.Set("Authorization", tc.header)
+			}
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Errorf("status = %d, want %d (body: %s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+		})
 	}
 }
 

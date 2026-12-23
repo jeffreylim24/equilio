@@ -75,8 +75,14 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, mer
 }
 
 // handleGetAccountByID handles GET /accounts/{id}. It returns 200 with the
-// account, 400 if id is not a positive integer, or 404 if no account has it.
-func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request) {
+// account to the merchant that owns it.
+//
+// Errors:
+//   - 400: id is not a positive integer
+//   - 401: missing or invalid API key
+//   - 403: account belongs to another merchant
+//   - 404: unknown account
+func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request, merchantID int64) {
 	raw := r.PathValue("id")
 	n, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || n <= 0 {
@@ -91,6 +97,10 @@ func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		sendInternalError(w, "get account by ID", err)
+		return
+	}
+	if !account.MerchantID.Valid || account.MerchantID.Int64 != merchantID {
+		sendError(w, http.StatusForbidden, "account belongs to another merchant")
 		return
 	}
 
