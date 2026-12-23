@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -62,35 +63,38 @@ func checkLedgerClean(t *testing.T) {
 	}
 }
 
+// injectFault breaks the test database with one SQL statement, and repairs it with another when
+// the test ends.
+func injectFault(t *testing.T, breakSQL, repairSQL string) {
+	t.Helper()
+	exec(t, breakSQL)
+	t.Cleanup(func() {
+		// Not t.Context(): it is already canceled when cleanup runs.
+		if _, err := testPool.Exec(context.Background(), repairSQL); err != nil {
+			t.Errorf("repair with %q: %v", repairSQL, err)
+		}
+	})
+}
+
 // blockCredits makes the credit entry, the last write of a transfer or deposit, fail. Everything
 // before it, including the debit entry, still succeeds. Call it after seeding, because a deposit
 // writes a credit too.
 func blockCredits(t *testing.T) {
 	t.Helper()
 	// NOT VALID skips the entries that already exist.
-	exec(t, "ALTER TABLE entries ADD CONSTRAINT test_block_credits CHECK (amount < 0) NOT VALID")
-	t.Cleanup(func() {
-		// Not t.Context(): it is already canceled when cleanup runs.
-		_, err := testPool.Exec(context.Background(), "ALTER TABLE entries DROP CONSTRAINT test_block_credits")
-		if err != nil {
-			t.Errorf("drop blocking constraint: %v", err)
-		}
-	})
+	injectFault(t,
+		"ALTER TABLE entries ADD CONSTRAINT test_block_credits CHECK (amount < 0) NOT VALID",
+		"ALTER TABLE entries DROP CONSTRAINT test_block_credits")
 }
 
 // failCommits makes every transaction that writes a ledger entry fail at COMMIT, after all its
 // statements have succeeded. Call it after seeding, because a deposit writes entries too.
 func failCommits(t *testing.T) {
 	t.Helper()
-	exec(t, `CREATE FUNCTION test_fail_commit() RETURNS trigger LANGUAGE plpgsql
-		AS $$ BEGIN RAISE EXCEPTION 'commit blocked by test'; END $$`)
-	t.Cleanup(func() {
-		// Not t.Context(): it is already canceled when cleanup runs. CASCADE drops the trigger.
-		_, err := testPool.Exec(context.Background(), "DROP FUNCTION test_fail_commit CASCADE")
-		if err != nil {
-			t.Errorf("drop commit trigger: %v", err)
-		}
-	})
+	injectFault(t,
+		`CREATE FUNCTION test_fail_commit() RETURNS trigger LANGUAGE plpgsql
+		AS $$ BEGIN RAISE EXCEPTION 'commit blocked by test'; END $$`,
+		"DROP FUNCTION test_fail_commit CASCADE") // CASCADE drops the trigger below too
 	// INITIALLY DEFERRED moves the check from the INSERT to the COMMIT.
 	exec(t, `CREATE CONSTRAINT TRIGGER test_fail_commit AFTER INSERT ON entries
 		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_fail_commit()`)
@@ -1049,4 +1053,57 @@ func TestCreateTransfer_Crossfire(t *testing.T) {
 		t.Errorf("transfers = %d, want 50", n)
 	}
 	checkLedgerClean(t)
+}
+
+// TestDatabaseFailure_Is500 breaks the query each endpoint depends on, after the API key check.
+// The merchant did nothing wrong, so the answer must be a 500 and not a 4xx, and it must not
+// show the database's error.
+func TestDatabaseFailure_Is500(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 100)
+	if rec := postTransferWithKey(t, srv, "Alice", "used-key", alice.ID, bob.ID, 10); rec.Code != http.StatusCreated {
+		t.Fatalf("first payment: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+
+	const (
+		hideAccounts = "ALTER TABLE accounts RENAME TO accounts_hidden"
+		showAccounts = "ALTER TABLE accounts_hidden RENAME TO accounts"
+		hideResponse = "ALTER TABLE idempotency_keys RENAME COLUMN response_status TO status_hidden"
+		showResponse = "ALTER TABLE idempotency_keys RENAME COLUMN status_hidden TO response_status"
+	)
+	transfer := fmt.Sprintf(`{"from_account_id": %d, "to_account_id": %d, "amount": 10}`, alice.ID, bob.ID)
+
+	for _, tc := range []struct {
+		name                string
+		breakSQL, repairSQL string
+		method, path        string
+		body, key           string
+	}{
+		{"create account", hideAccounts, showAccounts, http.MethodPost, "/accounts", `{"name": "Savings"}`, ""},
+		{"read account", hideAccounts, showAccounts, http.MethodGet, fmt.Sprintf("/accounts/%d", alice.ID), "", ""},
+		{"lock accounts", hideAccounts, showAccounts, http.MethodPost, "/transfers", transfer, "new-key"},
+		// Claiming the key still works; only reading the saved response fails.
+		{"replay response", hideResponse, showResponse, http.MethodPost, "/transfers", transfer, "used-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			injectFault(t, tc.breakSQL, tc.repairSQL)
+
+			req := httptest.NewRequest(tc.method, tc.path, bytes.NewReader([]byte(tc.body)))
+			req.Header.Set("Authorization", "Bearer Alice-key")
+			req.Header.Set("Idempotency-Key", tc.key)
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusInternalServerError {
+				t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusInternalServerError, rec.Body.String())
+			}
+			// The exact body, because anything more could be the database's error.
+			if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"internal error"}`; got != want {
+				t.Errorf("body = %s, want %s", got, want)
+			}
+		})
+	}
 }
