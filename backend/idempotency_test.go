@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/jeffreylim24/equilio/backend/db"
@@ -116,4 +117,30 @@ func TestCreateTransfer_MissingKey(t *testing.T) {
 
 	checkStatus(t, rec, http.StatusBadRequest)
 	checkTransfersFrom(t, alice.ID, 0)
+}
+
+// TestCreateTransfer_KeyFormat sends a payment Alice can afford, so only the key can stop it.
+func TestCreateTransfer_KeyFormat(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		key        string
+		wantStatus int
+		wantSent   int
+	}{
+		{"longest allowed", strings.Repeat("k", 255), http.StatusCreated, 1},
+		{"one byte too long", strings.Repeat("k", 256), http.StatusBadRequest, 0},
+		{"not valid UTF-8", "order-\xff", http.StatusBadRequest, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetDB(t)
+			alice := createAccount(t, "Alice")
+			bob := createAccount(t, "Bob")
+			seed(t, alice.ID, 100)
+
+			rec := postTransferWithKey("Alice", tc.key, alice.ID, bob.ID, 10)
+
+			checkStatus(t, rec, tc.wantStatus)
+			checkTransfersFrom(t, alice.ID, tc.wantSent)
+		})
+	}
 }

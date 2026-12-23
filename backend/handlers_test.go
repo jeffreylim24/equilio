@@ -58,6 +58,18 @@ func TestCreateAccount_BlankName(t *testing.T) {
 	}
 }
 
+// TestCreateAccount_NullCharacterInName sends the one character that is valid in JSON but that
+// Postgres can't store in text. That is bad input, not a server failure.
+func TestCreateAccount_NullCharacterInName(t *testing.T) {
+	resetDB(t)
+	createMerchant(t, "Alice", "Alice-key")
+
+	rec := send(request{method: http.MethodPost, path: "/accounts", apiKey: "Alice-key", body: `{"name": "a\u0000b"}`})
+
+	checkStatus(t, rec, http.StatusBadRequest)
+	errorMessage(t, rec)
+}
+
 // TestCreateAccount_MalformedJSON checks the message too: without the JSON check the name
 // would be empty, which is also a 400 but blames the wrong thing.
 func TestCreateAccount_MalformedJSON(t *testing.T) {

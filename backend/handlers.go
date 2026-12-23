@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -47,7 +48,7 @@ func sendInternalError(w http.ResponseWriter, label string, err error) {
 // always starts at 0: the API never creates money.
 //
 // Errors:
-//   - 400: malformed JSON or blank name
+//   - 400: malformed JSON, or a name that is blank or contains a null character
 //   - 401: missing or invalid API key
 func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, merchantID int64) {
 	var req struct {
@@ -62,6 +63,11 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, mer
 	// The DB's name_not_blank CHECK is the real guarantee; this gives a clear 400.
 	if strings.TrimSpace(req.Name) == "" {
 		sendError(w, http.StatusBadRequest, "name must be non-empty")
+		return
+	}
+	// Valid in JSON, but Postgres can't store it in text.
+	if strings.ContainsRune(req.Name, 0) {
+		sendError(w, http.StatusBadRequest, "name must not contain a null character")
 		return
 	}
 
@@ -109,6 +115,10 @@ func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request, me
 	sendJSON(w, http.StatusOK, account)
 }
 
+// maxIdempotencyKeyBytes leaves plenty of room for a UUID or an order number, and keeps the key
+// well under the size Postgres can index (about 2,700 bytes).
+const maxIdempotencyKeyBytes = 255
+
 // transferRequest is the validated input of POST /transfers.
 type transferRequest struct {
 	FromAccountID  int64  `json:"from_account_id"`
@@ -138,6 +148,13 @@ func parseTransferRequest(r *http.Request) (transferRequest, error) {
 	if req.IdempotencyKey == "" {
 		return req, errors.New("missing Idempotency-Key header")
 	}
+	if len(req.IdempotencyKey) > maxIdempotencyKeyBytes {
+		return req, fmt.Errorf("Idempotency-Key must be at most %d bytes", maxIdempotencyKeyBytes)
+	}
+	// Unlike JSON text, a header can hold any bytes, and Postgres only stores valid UTF-8.
+	if !utf8.ValidString(req.IdempotencyKey) {
+		return req, errors.New("Idempotency-Key must be valid UTF-8")
+	}
 	return req, nil
 }
 
@@ -150,7 +167,7 @@ func parseTransferRequest(r *http.Request) (transferRequest, error) {
 // use the same one.
 //
 // Errors:
-//   - 400: bad input or missing key
+//   - 400: bad input, or a key that is missing, too long or not valid UTF-8
 //   - 401: missing or invalid API key
 //   - 403: from account belongs to another merchant
 //   - 404: unknown account

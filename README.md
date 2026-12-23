@@ -78,11 +78,11 @@ Every request needs an API key: `Authorization: Bearer <key>`. A missing or unkn
 
 | Method | Path | Body | Success | Errors |
 | --- | --- | --- | --- | --- |
-| `POST` | `/accounts` | `{"name": "..."}` | `201` with the account, owned by the caller | `400` blank name |
+| `POST` | `/accounts` | `{"name": "..."}` | `201` with the account, owned by the caller | `400` invalid name |
 | `GET` | `/accounts/{id}` | | `200` with the account | `400` bad ID, `403` not yours, `404` not found |
 | `POST` | `/transfers` | `{"from_account_id": 2, "to_account_id": 3, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your `from` account, `404` account not found, `409` insufficient balance, `422` key reused with a different body |
 
-`POST /transfers` also needs an `Idempotency-Key` header. Sending the same key and body again returns the
+`POST /transfers` also needs an `Idempotency-Key` header of up to 255 bytes. Sending the same key and body again returns the
 original response without moving money again. You can send *to* any account, but only *from* your own.
 
 Amounts are integer cents (SGD).
