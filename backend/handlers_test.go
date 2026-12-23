@@ -62,6 +62,22 @@ func checkLedgerClean(t *testing.T) {
 	}
 }
 
+// blockCredits makes the credit entry, the last write of a transfer or deposit, fail. Everything
+// before it, including the debit entry, still succeeds. Call it after seeding, because a deposit
+// writes a credit too.
+func blockCredits(t *testing.T) {
+	t.Helper()
+	// NOT VALID skips the entries that already exist.
+	exec(t, "ALTER TABLE entries ADD CONSTRAINT test_block_credits CHECK (amount < 0) NOT VALID")
+	t.Cleanup(func() {
+		// Not t.Context(): it is already canceled when cleanup runs.
+		_, err := testPool.Exec(context.Background(), "ALTER TABLE entries DROP CONSTRAINT test_block_credits")
+		if err != nil {
+			t.Errorf("drop blocking constraint: %v", err)
+		}
+	})
+}
+
 // failCommits makes every transaction that writes a ledger entry fail at COMMIT, after all its
 // statements have succeeded. Call it after seeding, because a deposit writes entries too.
 func failCommits(t *testing.T) {
@@ -563,21 +579,7 @@ func TestCreateTransfer_RollsBackWhenLastEntryFails(t *testing.T) {
 	receiver := createAccount(t, "Receiver")
 	seed(t, sender.ID, 100)
 
-	// Blocks positive entries, so the debit entry is written and the credit entry fails.
-	// Added after the seed, which writes a credit too; NOT VALID skips the seed's existing row.
-	_, err := testPool.Exec(t.Context(),
-		"ALTER TABLE entries ADD CONSTRAINT test_block_credits CHECK (amount < 0) NOT VALID")
-	if err != nil {
-		t.Fatalf("add blocking constraint: %v", err)
-	}
-	t.Cleanup(func() {
-		// Not t.Context(): it is already canceled when cleanup runs.
-		_, err := testPool.Exec(context.Background(),
-			"ALTER TABLE entries DROP CONSTRAINT IF EXISTS test_block_credits")
-		if err != nil {
-			t.Errorf("drop blocking constraint: %v", err)
-		}
-	})
+	blockCredits(t)
 
 	rec := postTransfer(t, srv, "Sender", sender.ID, receiver.ID, 30)
 
