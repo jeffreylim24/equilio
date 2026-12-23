@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jeffreylim24/equilio/backend/db"
 )
@@ -93,12 +94,18 @@ func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request) {
 	sendJSON(w, http.StatusOK, account)
 }
 
-// handleCreateTransfer handles POST /transfers. The body is
-// {"from_account_id": 1, "to_account_id": 2, "amount": 500}, with amount in cents.
-// In one transaction it deducts from the source, adds to the destination and
-// records a transfer row; it returns 201 with that row. It returns 400 for bad
-// input (malformed JSON, non-positive IDs or amount, same account on both sides),
-// 404 if either account doesn't exist, and 409 if the source balance is too low.
+// handleCreateTransfer handles POST /transfers: it moves amount cents between two
+// accounts and returns 201 with the transfer. The body is
+// {"from_account_id": 1, "to_account_id": 2, "amount": 500}.
+//
+// The Idempotency-Key header is required. A retry with the same key and body gets the
+// original response without moving money again.
+//
+// Errors:
+//   - 400: bad input or missing key
+//   - 404: unknown account
+//   - 409: insufficient balance
+//   - 422: key already used with a different body
 func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		FromAccountID int64 `json:"from_account_id"`
@@ -123,6 +130,17 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	idempotencyKey := r.Header.Get("Idempotency-Key")
+	if idempotencyKey == "" {
+		sendError(w, http.StatusBadRequest, "missing Idempotency-Key header")
+		return
+	}
+	requestBodyJSON, err := json.Marshal(req)
+	if err != nil {
+		sendInternalError(w, "marshal request", err)
+		return
+	}
+
 	tx, err := s.pool.Begin(r.Context())
 	if err != nil {
 		sendInternalError(w, "begin", err)
@@ -130,6 +148,32 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 	qtx := s.queries.WithTx(tx)
+
+	rowsAffected, err := qtx.ClaimIdempotencyKey(r.Context(), db.ClaimIdempotencyKeyParams{
+		IdempotencyKey: idempotencyKey,
+		RequestBody:    requestBodyJSON,
+	})
+	if err != nil {
+		sendInternalError(w, "claim idempotency key", err)
+		return
+	}
+	if rowsAffected == 0 {
+		// Idempotency Key is already claimed
+		storedResponse, err := qtx.GetStoredResponse(r.Context(), db.GetStoredResponseParams{
+			RequestBody:    requestBodyJSON,
+			IdempotencyKey: idempotencyKey,
+		})
+		if err != nil {
+			sendInternalError(w, "get stored response", err)
+			return
+		}
+		if !storedResponse.SameBody {
+			sendError(w, http.StatusUnprocessableEntity, "different request body with same idempotency key")
+			return
+		}
+		sendJSON(w, int(storedResponse.ResponseStatus.Int32), json.RawMessage(storedResponse.ResponseBody))
+		return
+	}
 
 	// getAccountForUpdate sends the 404 or 500 itself, so on false the caller just returns.
 	// Each read is checked before the next one runs: after a failed statement the
@@ -216,6 +260,22 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		sendInternalError(w, "create to entry", err)
+		return
+	}
+
+	transferJSON, err := json.Marshal(transfer)
+	if err != nil {
+		sendInternalError(w, "marshal transfer", err)
+		return
+	}
+
+	err = qtx.SetResponse(r.Context(), db.SetResponseParams{
+		ResponseStatus: pgtype.Int4{Int32: http.StatusCreated, Valid: true},
+		ResponseBody:   transferJSON,
+		IdempotencyKey: idempotencyKey,
+	})
+	if err != nil {
+		sendInternalError(w, "set response", err)
 		return
 	}
 

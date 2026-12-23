@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -25,6 +26,7 @@ func postTransfer(t *testing.T, srv *Server, from, to, amount int64) *httptest.R
 		t.Fatalf("marshal: %v", err)
 	}
 	req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+	req.Header.Set("Idempotency-Key", rand.Text())
 	rec := httptest.NewRecorder()
 	srv.routes().ServeHTTP(rec, req)
 	return rec
@@ -187,6 +189,7 @@ func TestCreateTransfer_AccountNotFound(t *testing.T) {
 			}
 
 			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+			req.Header.Set("Idempotency-Key", rand.Text())
 			rec := httptest.NewRecorder()
 			srv.routes().ServeHTTP(rec, req)
 
@@ -227,6 +230,7 @@ func TestCreateTransfer_FromFundingAccount(t *testing.T) {
 		t.Fatalf("marshal: %v", err)
 	}
 	req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+	req.Header.Set("Idempotency-Key", rand.Text())
 	rec := httptest.NewRecorder()
 	srv.routes().ServeHTTP(rec, req)
 
@@ -493,6 +497,7 @@ func TestCreateTransfer_ConcurrentWithdrawals(t *testing.T) {
 		wg.Go(func() {
 			// A reader is consumed once read, so each request needs its own.
 			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+			req.Header.Set("Idempotency-Key", rand.Text())
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			// Each goroutine writes only its own slot, so no mutex is needed.
@@ -585,6 +590,7 @@ func TestCreateTransfer_Crossfire(t *testing.T) {
 	for i := range 50 {
 		wg.Go(func() {
 			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(bodies[i%2]))
+			req.Header.Set("Idempotency-Key", rand.Text())
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			codes[i] = rec.Code
