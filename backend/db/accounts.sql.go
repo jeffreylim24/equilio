@@ -119,3 +119,15 @@ func (q *Queries) GetAccountByIDForUpdate(ctx context.Context, id int64) (Accoun
 	)
 	return i, err
 }
+
+const getFundingAccountID = `-- name: GetFundingAccountID :one
+SELECT id FROM accounts
+WHERE is_funding
+`
+
+func (q *Queries) GetFundingAccountID(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, getFundingAccountID)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}

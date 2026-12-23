@@ -124,14 +124,12 @@ func TestReconcile_FindsPlantedDamage(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := &Server{queries: db.New(testPool), pool: testPool}
-			fundingID := resetDB(t)
+			resetDB(t)
 
 			alice := createAccount(t, "Alice")
 			bob := createAccount(t, "Bob")
-			if rec := postTransfer(t, srv, fundingID, alice.ID, 1000); rec.Code != http.StatusCreated {
-				t.Fatalf("seed: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
-			}
-			rec := postTransfer(t, srv, alice.ID, bob.ID, 300)
+			seed(t, alice.ID, 1000)
+			rec := postTransfer(t, srv, "Alice", alice.ID, bob.ID, 300)
 			if rec.Code != http.StatusCreated {
 				t.Fatalf("transfer: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
 			}

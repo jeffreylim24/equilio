@@ -106,10 +106,12 @@ func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request) {
 //
 // Errors:
 //   - 400: bad input or missing key
+//   - 401: missing or invalid API key
+//   - 403: from account belongs to another merchant
 //   - 404: unknown account
 //   - 409: insufficient balance
 //   - 422: key already used with a different body
-func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, merchantID int64) {
 	var req struct {
 		FromAccountID int64 `json:"from_account_id"`
 		ToAccountID   int64 `json:"to_account_id"`
@@ -178,91 +180,32 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// getAccountForUpdate sends the 404 or 500 itself, so on false the caller just returns.
-	// Each read is checked before the next one runs: after a failed statement the
-	// transaction is aborted and a second read would only report 25P02.
-	getAccountForUpdate := func(id int64, side string) (db.Account, bool) {
-		acc, err := qtx.GetAccountByIDForUpdate(r.Context(), id)
-		if errors.Is(err, pgx.ErrNoRows) {
-			sendError(w, http.StatusNotFound, fmt.Sprintf("%s account %d not found", side, id))
-			return acc, false
-		}
-		if err != nil {
-			sendInternalError(w, "get "+side+" account", err)
-			return acc, false
-		}
-		return acc, true
+	// Locked so the balance check sees the committed balance, not a stale one.
+	fromAccount, err := lockAccounts(r.Context(), qtx, req.FromAccountID, req.ToAccountID)
+	var notFound *accountNotFoundError
+	if errors.As(err, &notFound) {
+		sendError(w, http.StatusNotFound, notFound.Error())
+		return
+	}
+	if err != nil {
+		sendInternalError(w, "lock accounts", err)
+		return
 	}
 
-	// Both rows are locked so the balance check sees the committed balance, not a stale one.
-	// Lower ID first: every transfer takes the locks in the same order, so opposite-direction
-	// transfers can't deadlock.
-	var fromAccount db.Account
-	var ok bool
-	if req.FromAccountID < req.ToAccountID {
-		if fromAccount, ok = getAccountForUpdate(req.FromAccountID, "from"); !ok {
-			return
-		}
-		if _, ok = getAccountForUpdate(req.ToAccountID, "to"); !ok {
-			return
-		}
-	} else {
-		if _, ok = getAccountForUpdate(req.ToAccountID, "to"); !ok {
-			return
-		}
-		if fromAccount, ok = getAccountForUpdate(req.FromAccountID, "from"); !ok {
-			return
-		}
+	// Before the balance check, so a 409 can't be used to probe someone else's balance.
+	// Valid is false for the funding account, which has no owner; its Int64 would read as 0.
+	if !fromAccount.MerchantID.Valid || fromAccount.MerchantID.Int64 != merchantID {
+		sendError(w, http.StatusForbidden, "from account belongs to another merchant")
+		return
 	}
-	if !fromAccount.IsFunding && req.Amount > fromAccount.Balance {
+	if req.Amount > fromAccount.Balance {
 		sendError(w, http.StatusConflict, "insufficient balance")
 		return
 	}
 
-	_, err = qtx.DeductAccountBalance(r.Context(), db.DeductAccountBalanceParams{
-		Amount: req.Amount,
-		ID:     req.FromAccountID,
-	})
+	transfer, err := moveMoney(r.Context(), qtx, req.FromAccountID, req.ToAccountID, req.Amount)
 	if err != nil {
-		sendInternalError(w, "deduct balance", err)
-		return
-	}
-
-	_, err = qtx.AddAccountBalance(r.Context(), db.AddAccountBalanceParams{
-		Amount: req.Amount,
-		ID:     req.ToAccountID,
-	})
-	if err != nil {
-		sendInternalError(w, "add balance", err)
-		return
-	}
-
-	transfer, err := qtx.CreateNewTransfer(r.Context(), db.CreateNewTransferParams{
-		FromAccountID: req.FromAccountID,
-		ToAccountID:   req.ToAccountID,
-		Amount:        req.Amount,
-	})
-	if err != nil {
-		sendInternalError(w, "create new transfer", err)
-		return
-	}
-
-	_, err = qtx.CreateEntry(r.Context(), db.CreateEntryParams{
-		TransferID: transfer.ID,
-		AccountID:  transfer.FromAccountID,
-		Amount:     -req.Amount,
-	})
-	if err != nil {
-		sendInternalError(w, "create from entry", err)
-		return
-	}
-	_, err = qtx.CreateEntry(r.Context(), db.CreateEntryParams{
-		TransferID: transfer.ID,
-		AccountID:  transfer.ToAccountID,
-		Amount:     req.Amount,
-	})
-	if err != nil {
-		sendInternalError(w, "create to entry", err)
+		sendInternalError(w, "move money", err)
 		return
 	}
 

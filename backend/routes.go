@@ -8,6 +8,6 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /accounts", s.requireMerchant(s.handleCreateAccount))
 	mux.HandleFunc("GET /accounts/{id}", s.handleGetAccountByID)
-	mux.HandleFunc("POST /transfers", s.handleCreateTransfer)
+	mux.HandleFunc("POST /transfers", s.requireMerchant(s.handleCreateTransfer))
 	return mux
 }

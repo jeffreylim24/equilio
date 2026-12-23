@@ -28,14 +28,37 @@ func createAccount(t *testing.T, name string) db.Account {
 	return acc
 }
 
-// postTransfer sends POST /transfers with a fresh idempotency key, so every call is a new payment.
-func postTransfer(t *testing.T, srv *Server, from, to, amount int64) *httptest.ResponseRecorder {
+// seed gives an account money the way it really enters the system, so it has ledger entries.
+func seed(t *testing.T, accountID, amount int64) {
 	t.Helper()
-	return postTransferWithKey(t, srv, rand.Text(), from, to, amount)
+	if _, err := deposit(t.Context(), testPool, accountID, amount); err != nil {
+		t.Fatalf("seed account %d: %v", accountID, err)
+	}
+}
+
+// checkBalances compares stored balances with want, which maps account ID to balance.
+func checkBalances(t *testing.T, want map[int64]int64) {
+	t.Helper()
+	for id, balance := range want {
+		acc, err := db.New(testPool).GetAccountByID(t.Context(), id)
+		if err != nil {
+			t.Fatalf("read account %d: %v", id, err)
+		}
+		if acc.Balance != balance {
+			t.Errorf("account %d (%s) balance = %d, want %d", id, acc.Name, acc.Balance, balance)
+		}
+	}
+}
+
+// postTransfer sends POST /transfers with a fresh idempotency key, so every call is a new payment.
+// caller is the merchant's name, as given to createAccount.
+func postTransfer(t *testing.T, srv *Server, caller string, from, to, amount int64) *httptest.ResponseRecorder {
+	t.Helper()
+	return postTransferWithKey(t, srv, caller, rand.Text(), from, to, amount)
 }
 
 // postTransferWithKey sends POST /transfers through the real routes and returns the recorded response.
-func postTransferWithKey(t *testing.T, srv *Server, key string, from, to, amount int64) *httptest.ResponseRecorder {
+func postTransferWithKey(t *testing.T, srv *Server, caller, key string, from, to, amount int64) *httptest.ResponseRecorder {
 	t.Helper()
 	payload, err := json.Marshal(map[string]int64{
 		"from_account_id": from,
@@ -46,6 +69,7 @@ func postTransferWithKey(t *testing.T, srv *Server, key string, from, to, amount
 		t.Fatalf("marshal: %v", err)
 	}
 	req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer "+caller+"-key")
 	req.Header.Set("Idempotency-Key", key)
 	rec := httptest.NewRecorder()
 	srv.routes().ServeHTTP(rec, req)
@@ -248,6 +272,7 @@ func TestCreateTransfer_AccountNotFound(t *testing.T) {
 			}
 
 			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer Existing-key")
 			req.Header.Set("Idempotency-Key", rand.Text())
 			rec := httptest.NewRecorder()
 			srv.routes().ServeHTTP(rec, req)
@@ -269,46 +294,30 @@ func TestCreateTransfer_AccountNotFound(t *testing.T) {
 	}
 }
 
-// TestCreateTransfer_FromFundingAccount sends money from a funding account holding 0. It must
-// succeed and leave the funding account negative, because that is how money enters the system.
-func TestCreateTransfer_FromFundingAccount(t *testing.T) {
+// TestCreateTransfer_NotOwner has Mallory send to their own account from accounts they don't
+// own. Each must be refused with 403 and move nothing.
+func TestCreateTransfer_NotOwner(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
-	fundingID := resetDB(t)
 
-	merchant := createAccount(t, "Merchant")
+	for _, victim := range []string{"Alice", "funding"} {
+		t.Run("from "+victim, func(t *testing.T) {
+			fundingID := resetDB(t)
+			alice := createAccount(t, "Alice")
+			mallory := createAccount(t, "Mallory")
+			seed(t, alice.ID, 500)
 
-	payload, err := json.Marshal(map[string]int64{
-		"from_account_id": fundingID,
-		"to_account_id":   merchant.ID,
-		"amount":          500,
-	})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
-	req.Header.Set("Idempotency-Key", rand.Text())
-	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
+			from := alice.ID
+			if victim == "funding" {
+				from = fundingID
+			}
+			// Less than Alice holds, so only the ownership check can refuse it.
+			rec := postTransfer(t, srv, "Mallory", from, mallory.ID, 300)
 
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
-	}
-
-	for _, c := range []struct {
-		name string
-		id   int64
-		want int64
-	}{
-		{"funding", fundingID, -500},
-		{"merchant", merchant.ID, 500},
-	} {
-		acc, err := srv.queries.GetAccountByID(t.Context(), c.id)
-		if err != nil {
-			t.Fatalf("read %s account: %v", c.name, err)
-		}
-		if acc.Balance != c.want {
-			t.Errorf("%s balance = %d, want %d", c.name, acc.Balance, c.want)
-		}
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusForbidden, rec.Body.String())
+			}
+			checkBalances(t, map[int64]int64{fundingID: -500, alice.ID: 500, mallory.ID: 0})
+		})
 	}
 }
 
@@ -316,17 +325,15 @@ func TestCreateTransfer_FromFundingAccount(t *testing.T) {
 // refused with 409 and leave both balances and the transfers table unchanged.
 func TestCreateTransfer_InsufficientBalance(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
-	fundingID := resetDB(t)
+	resetDB(t)
 
 	sender := createAccount(t, "Sender")
 	receiver := createAccount(t, "Receiver")
 
 	// Seed through the funding account so the sender's 100 has ledger entries.
-	if rec := postTransfer(t, srv, fundingID, sender.ID, 100); rec.Code != http.StatusCreated {
-		t.Fatalf("seed: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
-	}
+	seed(t, sender.ID, 100)
 
-	rec := postTransfer(t, srv, sender.ID, receiver.ID, 500)
+	rec := postTransfer(t, srv, "Sender", sender.ID, receiver.ID, 500)
 
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusConflict, rec.Body.String())
@@ -378,10 +385,8 @@ func TestCreateTransfer_WritesBalancedEntries(t *testing.T) {
 	alice := createAccount(t, "Alice")
 	bob := createAccount(t, "Bob")
 
-	if rec := postTransfer(t, srv, fundingID, alice.ID, 1000); rec.Code != http.StatusCreated {
-		t.Fatalf("seed: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
-	}
-	if rec := postTransfer(t, srv, alice.ID, bob.ID, 300); rec.Code != http.StatusCreated {
+	seed(t, alice.ID, 1000)
+	if rec := postTransfer(t, srv, "Alice", alice.ID, bob.ID, 300); rec.Code != http.StatusCreated {
 		t.Fatalf("transfer: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
 	}
 
@@ -432,13 +437,11 @@ func TestCreateTransfer_WritesBalancedEntries(t *testing.T) {
 // then, and none of them may stick.
 func TestCreateTransfer_RollsBackWhenLastEntryFails(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
-	fundingID := resetDB(t)
+	resetDB(t)
 
 	sender := createAccount(t, "Sender")
 	receiver := createAccount(t, "Receiver")
-	if rec := postTransfer(t, srv, fundingID, sender.ID, 100); rec.Code != http.StatusCreated {
-		t.Fatalf("seed: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
-	}
+	seed(t, sender.ID, 100)
 
 	// Blocks positive entries, so the debit entry is written and the credit entry fails.
 	// Added after the seed, which writes a credit too; NOT VALID skips the seed's existing row.
@@ -456,7 +459,7 @@ func TestCreateTransfer_RollsBackWhenLastEntryFails(t *testing.T) {
 		}
 	})
 
-	rec := postTransfer(t, srv, sender.ID, receiver.ID, 30)
+	rec := postTransfer(t, srv, "Sender", sender.ID, receiver.ID, 30)
 
 	// Any other status means the request never reached the writes.
 	if rec.Code != http.StatusInternalServerError {
@@ -529,6 +532,7 @@ func TestCreateTransfer_ConcurrentWithdrawals(t *testing.T) {
 		wg.Go(func() {
 			// A reader is consumed once read, so each request needs its own.
 			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer Sender-key")
 			req.Header.Set("Idempotency-Key", rand.Text())
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
@@ -579,13 +583,11 @@ func TestCreateTransfer_ConcurrentWithdrawals(t *testing.T) {
 // idempotency key. The money must move once, and every response must describe that transfer.
 func TestCreateTransfer_SameKeyConcurrent(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
-	fundingID := resetDB(t)
+	resetDB(t)
 
 	alice := createAccount(t, "Alice")
 	bob := createAccount(t, "Bob")
-	if rec := postTransfer(t, srv, fundingID, alice.ID, 100); rec.Code != http.StatusCreated {
-		t.Fatalf("seed Alice: status = %d, body %s", rec.Code, rec.Body)
-	}
+	seed(t, alice.ID, 100)
 
 	payload, err := json.Marshal(map[string]int64{
 		"from_account_id": alice.ID,
@@ -604,6 +606,7 @@ func TestCreateTransfer_SameKeyConcurrent(t *testing.T) {
 	for i := range 50 {
 		wg.Go(func() {
 			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer Alice-key")
 			req.Header.Set("Idempotency-Key", key)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
@@ -666,19 +669,17 @@ func TestCreateTransfer_SameKeyConcurrent(t *testing.T) {
 // request must be refused with 422 and leave the first payment as it was.
 func TestCreateTransfer_SameKeyDifferentBody(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
-	fundingID := resetDB(t)
+	resetDB(t)
 
 	alice := createAccount(t, "Alice")
 	bob := createAccount(t, "Bob")
-	if rec := postTransfer(t, srv, fundingID, alice.ID, 100); rec.Code != http.StatusCreated {
-		t.Fatalf("seed Alice: status = %d, body %s", rec.Code, rec.Body)
-	}
+	seed(t, alice.ID, 100)
 
 	key := rand.Text()
-	if rec := postTransferWithKey(t, srv, key, alice.ID, bob.ID, 10); rec.Code != http.StatusCreated {
+	if rec := postTransferWithKey(t, srv, "Alice", key, alice.ID, bob.ID, 10); rec.Code != http.StatusCreated {
 		t.Fatalf("first request: status = %d, want 201, body %s", rec.Code, rec.Body)
 	}
-	if rec := postTransferWithKey(t, srv, key, alice.ID, bob.ID, 50); rec.Code != http.StatusUnprocessableEntity {
+	if rec := postTransferWithKey(t, srv, "Alice", key, alice.ID, bob.ID, 50); rec.Code != http.StatusUnprocessableEntity {
 		t.Errorf("second request: status = %d, want 422, body %s", rec.Code, rec.Body)
 	}
 
@@ -713,19 +714,17 @@ func TestCreateTransfer_SameKeyDifferentBody(t *testing.T) {
 // a top-up. The refusal must not use up the key, so the retry goes through as a new attempt.
 func TestCreateTransfer_FailedTransferFreesKey(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
-	fundingID := resetDB(t)
+	resetDB(t)
 
 	alice := createAccount(t, "Alice")
 	bob := createAccount(t, "Bob")
 
 	key := rand.Text()
-	if rec := postTransferWithKey(t, srv, key, alice.ID, bob.ID, 10); rec.Code != http.StatusConflict {
+	if rec := postTransferWithKey(t, srv, "Alice", key, alice.ID, bob.ID, 10); rec.Code != http.StatusConflict {
 		t.Fatalf("before top-up: status = %d, want 409, body %s", rec.Code, rec.Body)
 	}
-	if rec := postTransfer(t, srv, fundingID, alice.ID, 100); rec.Code != http.StatusCreated {
-		t.Fatalf("top up Alice: status = %d, want 201, body %s", rec.Code, rec.Body)
-	}
-	if rec := postTransferWithKey(t, srv, key, alice.ID, bob.ID, 10); rec.Code != http.StatusCreated {
+	seed(t, alice.ID, 100)
+	if rec := postTransferWithKey(t, srv, "Alice", key, alice.ID, bob.ID, 10); rec.Code != http.StatusCreated {
 		t.Errorf("after top-up: status = %d, want 201, body %s", rec.Code, rec.Body)
 	}
 
@@ -760,13 +759,11 @@ func TestCreateTransfer_FailedTransferFreesKey(t *testing.T) {
 // Alice can afford it, so only the missing key can stop it.
 func TestCreateTransfer_MissingKey(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
-	fundingID := resetDB(t)
+	resetDB(t)
 
 	alice := createAccount(t, "Alice")
 	bob := createAccount(t, "Bob")
-	if rec := postTransfer(t, srv, fundingID, alice.ID, 100); rec.Code != http.StatusCreated {
-		t.Fatalf("seed Alice: status = %d, body %s", rec.Code, rec.Body)
-	}
+	seed(t, alice.ID, 100)
 
 	payload, err := json.Marshal(map[string]int64{
 		"from_account_id": alice.ID,
@@ -777,6 +774,7 @@ func TestCreateTransfer_MissingKey(t *testing.T) {
 		t.Fatalf("marshal: %v", err)
 	}
 	req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer Alice-key")
 	rec := httptest.NewRecorder()
 	srv.routes().ServeHTTP(rec, req)
 
@@ -814,6 +812,8 @@ func TestCreateTransfer_Crossfire(t *testing.T) {
 		t.Fatalf("seed account %d: %v", account_B.ID, err)
 	}
 
+	// callers[i] owns the from account of bodies[i].
+	callers := []string{"Alice", "Bob"}
 	bodies := make([][]byte, 2)
 	for i, dir := range []struct{ from, to int64 }{
 		{account_A.ID, account_B.ID},
@@ -835,6 +835,7 @@ func TestCreateTransfer_Crossfire(t *testing.T) {
 	for i := range 50 {
 		wg.Go(func() {
 			req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(bodies[i%2]))
+			req.Header.Set("Authorization", "Bearer "+callers[i%2]+"-key")
 			req.Header.Set("Idempotency-Key", rand.Text())
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)

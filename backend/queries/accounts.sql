@@ -23,3 +23,7 @@ UPDATE accounts
 SET balance = balance + @amount
 WHERE id = @id
 RETURNING *;
+
+-- name: GetFundingAccountID :one
+SELECT id FROM accounts
+WHERE is_funding;
