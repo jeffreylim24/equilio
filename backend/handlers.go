@@ -45,6 +45,10 @@ func sendInternalError(w http.ResponseWriter, label string, err error) {
 // handleCreateAccount handles POST /accounts. The body is {"name": "..."};
 // it returns 201 with the new account, owned by the calling merchant. Balance
 // always starts at 0: the API never creates money.
+//
+// Errors:
+//   - 400: malformed JSON or blank name
+//   - 401: missing or invalid API key
 func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, merchantID int64) {
 	var req struct {
 		Name string `json:"name"`
@@ -82,16 +86,15 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, mer
 //   - 403: account belongs to another merchant
 //   - 404: unknown account
 func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request, merchantID int64) {
-	raw := r.PathValue("id")
-	n, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || n <= 0 {
+	accountID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || accountID <= 0 {
 		sendError(w, http.StatusBadRequest, "invalid ID")
 		return
 	}
 
-	account, err := s.queries.GetAccountByID(r.Context(), n)
+	account, err := s.queries.GetAccountByID(r.Context(), accountID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		sendError(w, http.StatusNotFound, fmt.Sprintf("account %d not found", n))
+		sendError(w, http.StatusNotFound, fmt.Sprintf("account %d not found", accountID))
 		return
 	}
 	if err != nil {
