@@ -20,9 +20,9 @@ func (e *accountNotFoundError) Error() string {
 	return fmt.Sprintf("%s account %d not found", e.side, e.id)
 }
 
-// lockAccounts locks both accounts of a transfer until q's transaction ends and returns the
-// from account. A missing account gives an *accountNotFoundError.
-func lockAccounts(ctx context.Context, q *db.Queries, fromID, toID int64) (from db.Account, err error) {
+// lockAccounts locks both accounts of a transfer until q's transaction ends and returns them.
+// A missing account gives an *accountNotFoundError.
+func lockAccounts(ctx context.Context, q *db.Queries, fromID, toID int64) (from, to db.Account, err error) {
 	lock := func(id int64, side string) (db.Account, error) {
 		acc, err := q.GetAccountByIDForUpdate(ctx, id)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -39,15 +39,16 @@ func lockAccounts(ctx context.Context, q *db.Queries, fromID, toID int64) (from 
 	// failed statement the transaction is aborted and a second read would only report 25P02.
 	if fromID < toID {
 		if from, err = lock(fromID, "from"); err != nil {
-			return from, err
+			return from, to, err
 		}
-		_, err = lock(toID, "to")
-		return from, err
+		to, err = lock(toID, "to")
+		return from, to, err
 	}
-	if _, err = lock(toID, "to"); err != nil {
-		return from, err
+	if to, err = lock(toID, "to"); err != nil {
+		return from, to, err
 	}
-	return lock(fromID, "from")
+	from, err = lock(fromID, "from")
+	return from, to, err
 }
 
 // moveMoney updates both balances and records the transfer with its two ledger entries.
@@ -96,7 +97,7 @@ func deposit(ctx context.Context, pool *pgxpool.Pool, accountID, amount int64) (
 	if err != nil {
 		return db.Transfer{}, fmt.Errorf("get funding account: %w", err)
 	}
-	if _, err := lockAccounts(ctx, q, fundingID, accountID); err != nil {
+	if _, _, err := lockAccounts(ctx, q, fundingID, accountID); err != nil {
 		return db.Transfer{}, err
 	}
 	transfer, err := moveMoney(ctx, q, fundingID, accountID, amount)

@@ -3,7 +3,27 @@ package main
 import (
 	"errors"
 	"testing"
+
+	"github.com/jeffreylim24/equilio/backend/db"
 )
+
+// TestLockAccounts_ReturnsBothAccounts asks in both directions, because the accounts are locked
+// lowest ID first and must still come back as from and to.
+func TestLockAccounts_ReturnsBothAccounts(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+
+	for _, want := range []struct{ from, to db.Account }{{alice, bob}, {bob, alice}} {
+		from, to, err := lockAccounts(t.Context(), db.New(testPool), want.from.ID, want.to.ID)
+		if err != nil {
+			t.Fatalf("lock %s and %s: %v", want.from.Name, want.to.Name, err)
+		}
+		if from != want.from || to != want.to {
+			t.Errorf("got from %s to %s, want from %s to %s", from.Name, to.Name, want.from.Name, want.to.Name)
+		}
+	}
+}
 
 // TestDeposit checks that a deposit is a normal ledger transfer: the funding account goes
 // negative by the same amount and the reconciler finds nothing wrong.

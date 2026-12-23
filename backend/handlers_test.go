@@ -319,6 +319,21 @@ func TestCreateTransfer_NotOwner(t *testing.T) {
 	}
 }
 
+// TestCreateTransfer_ToFundingAccount has Alice send money they own and can afford, so only the
+// receiving account can be the reason it is refused.
+func TestCreateTransfer_ToFundingAccount(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	seed(t, alice.ID, 100)
+
+	rec := postTransfer("Alice", alice.ID, fundingID, 30)
+
+	checkStatus(t, rec, http.StatusForbidden)
+	errorMessage(t, rec)
+	checkBalances(t, map[int64]int64{fundingID: -100, alice.ID: 100})
+	checkTransfersFrom(t, alice.ID, 0)
+}
+
 // TestCreateTransfer_InsufficientBalance sends more than a normal account holds. It must be
 // refused with 409 and leave both balances and the transfers table unchanged.
 func TestCreateTransfer_InsufficientBalance(t *testing.T) {

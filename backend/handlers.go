@@ -169,7 +169,7 @@ func parseTransferRequest(r *http.Request) (transferRequest, error) {
 // Errors:
 //   - 400: bad input, or a key that is missing, too long or not valid UTF-8
 //   - 401: missing or invalid API key
-//   - 403: from account belongs to another merchant
+//   - 403: from account belongs to another merchant, or to account is the funding account
 //   - 404: unknown account
 //   - 409: insufficient balance
 //   - 422: key already used with a different body
@@ -199,7 +199,7 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, me
 	}
 
 	// Locked so the balance check sees the committed balance, not a stale one.
-	fromAccount, err := lockAccounts(r.Context(), qtx, req.FromAccountID, req.ToAccountID)
+	fromAccount, toAccount, err := lockAccounts(r.Context(), qtx, req.FromAccountID, req.ToAccountID)
 	var notFound *accountNotFoundError
 	if errors.As(err, &notFound) {
 		sendError(w, http.StatusNotFound, notFound.Error())
@@ -210,6 +210,11 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, me
 		return
 	}
 
+	// Money leaves the system only on purpose, the way deposit brings it in.
+	if toAccount.IsFunding {
+		sendError(w, http.StatusForbidden, "cannot transfer to the funding account")
+		return
+	}
 	// Before the balance check, so a 409 can't be used to probe someone else's balance.
 	if !isOwnedBy(fromAccount, merchantID) {
 		sendError(w, http.StatusForbidden, "from account belongs to another merchant")

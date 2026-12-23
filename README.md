@@ -80,10 +80,10 @@ Every request needs an API key: `Authorization: Bearer <key>`. A missing or unkn
 | --- | --- | --- | --- | --- |
 | `POST` | `/accounts` | `{"name": "..."}` | `201` with the account, owned by the caller | `400` invalid name |
 | `GET` | `/accounts/{id}` | | `200` with the account | `400` bad ID, `403` not yours, `404` not found |
-| `POST` | `/transfers` | `{"from_account_id": 2, "to_account_id": 3, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your `from` account, `404` account not found, `409` insufficient balance, `422` key reused with a different body |
+| `POST` | `/transfers` | `{"from_account_id": 2, "to_account_id": 3, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your `from` account or sending to the funding account, `404` account not found, `409` insufficient balance, `422` key reused with a different body |
 
 `POST /transfers` also needs an `Idempotency-Key` header of up to 255 bytes. Sending the same key and body again returns the
-original response without moving money again. You can send *to* any account, but only *from* your own.
+original response without moving money again. You can send *to* any merchant's account, but only *from* your own.
 
 Amounts are integer cents (SGD).
 
@@ -104,7 +104,7 @@ curl -s localhost:8080/accounts/2 -H "Authorization: Bearer alice-dev-key"
 
 Account 1 is the internal funding account, which stands for the outside world. Money enters only as a
 transfer from it, through an internal function that no API route reaches. There is no command for that
-yet, so new accounts stay at 0 outside the tests.
+yet, so new accounts stay at 0 outside the tests. Merchants can't send money to it either.
 
 ## Project layout
 
