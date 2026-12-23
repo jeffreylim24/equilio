@@ -748,6 +748,50 @@ func TestCreateTransfer_FailedTransferFreesKey(t *testing.T) {
 	}
 }
 
+// TestCreateTransfer_MissingKey sends a valid transfer without the Idempotency-Key header.
+// Alice can afford it, so only the missing key can stop it.
+func TestCreateTransfer_MissingKey(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	fundingID := resetDB(t)
+
+	alice, err := srv.queries.CreateAccount(t.Context(), "Alice")
+	if err != nil {
+		t.Fatalf("create Alice account: %v", err)
+	}
+	bob, err := srv.queries.CreateAccount(t.Context(), "Bob")
+	if err != nil {
+		t.Fatalf("create Bob account: %v", err)
+	}
+	if rec := postTransfer(t, srv, fundingID, alice.ID, 100); rec.Code != http.StatusCreated {
+		t.Fatalf("seed Alice: status = %d, body %s", rec.Code, rec.Body)
+	}
+
+	payload, err := json.Marshal(map[string]int64{
+		"from_account_id": alice.ID,
+		"to_account_id":   bob.ID,
+		"amount":          10,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/transfers", bytes.NewReader(payload))
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400, body %s", rec.Code, rec.Body)
+	}
+
+	var n int64
+	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers WHERE from_account_id = $1", alice.ID).Scan(&n)
+	if err != nil {
+		t.Fatalf("count transfers: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("transfers from Alice = %d, want 0", n)
+	}
+}
+
 // TestCreateTransfer_Crossfire sends 50 simultaneous 10-cent transfers between two accounts
 // holding 1000 each, half A→B and half B→A. Neither balance can run short, so every transfer
 // must succeed and both balances end where they started.
