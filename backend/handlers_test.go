@@ -126,6 +126,23 @@ func postTransferWithKey(t *testing.T, srv *Server, caller, key string, from, to
 	return rec
 }
 
+// TestSendJSON reads the header as the client received it: one set after WriteHeader would
+// show up in rec.Header() but never be sent.
+func TestSendJSON(t *testing.T) {
+	rec := httptest.NewRecorder()
+	sendJSON(rec, http.StatusCreated, map[string]int{"id": 1})
+
+	if rec.Code != http.StatusCreated {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusCreated)
+	}
+	if got := rec.Result().Header.Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q, want %q", got, "application/json")
+	}
+	if got, want := strings.TrimSpace(rec.Body.String()), `{"id":1}`; got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+}
+
 func TestCreateAccount_BlankName(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 
@@ -168,6 +185,26 @@ func TestCreateAccount_BlankName(t *testing.T) {
 				t.Errorf("merchant accounts = %d, want 0", n)
 			}
 		})
+	}
+}
+
+// TestCreateAccount_MalformedJSON checks the message too: without the JSON check the name
+// would be empty, which is also a 400 but blames the wrong thing.
+func TestCreateAccount_MalformedJSON(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	resetDB(t)
+	createMerchant(t, "Alice", "alice-key")
+
+	req := httptest.NewRequest(http.MethodPost, "/accounts", strings.NewReader(`{"name": `))
+	req.Header.Set("Authorization", "Bearer alice-key")
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"invalid JSON body"}`; got != want {
+		t.Errorf("body = %s, want %s", got, want)
 	}
 }
 
@@ -257,6 +294,28 @@ func TestCreateAccount_NoAPIKey(t *testing.T) {
 	}
 }
 
+// TestGetAccountByID_InvalidID sends IDs that no account can have. They must get a 400, not the
+// 404 of a valid ID that isn't in use.
+func TestGetAccountByID_InvalidID(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	resetDB(t)
+	createMerchant(t, "Alice", "alice-key")
+
+	// The last one is too big for int64.
+	for _, id := range []string{"abc", "0", "-5", "99999999999999999999"} {
+		t.Run(id, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/accounts/"+id, nil)
+			req.Header.Set("Authorization", "Bearer alice-key")
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusBadRequest, rec.Body.String())
+			}
+		})
+	}
+}
+
 // TestGetAccountByID_NotFound creates a decoy account so that a handler ignoring the
 // ID would return 200 instead of 404.
 func TestGetAccountByID_NotFound(t *testing.T) {
@@ -318,6 +377,28 @@ func TestGetAccountByID_OnlyOwner(t *testing.T) {
 				t.Errorf("status = %d, want %d (body: %s)", rec.Code, tc.wantStatus, rec.Body.String())
 			}
 		})
+	}
+}
+
+// TestParseTransferRequest_SmallestValues checks that 1 is allowed everywhere 0 is refused: the
+// first account ID on either side, and a 1-cent transfer.
+func TestParseTransferRequest_SmallestValues(t *testing.T) {
+	for _, want := range []transferRequest{
+		{FromAccountID: 1, ToAccountID: 2, Amount: 1, IdempotencyKey: "k"},
+		{FromAccountID: 2, ToAccountID: 1, Amount: 1, IdempotencyKey: "k"},
+	} {
+		body := fmt.Sprintf(`{"from_account_id": %d, "to_account_id": %d, "amount": %d}`,
+			want.FromAccountID, want.ToAccountID, want.Amount)
+		req := httptest.NewRequest(http.MethodPost, "/transfers", strings.NewReader(body))
+		req.Header.Set("Idempotency-Key", want.IdempotencyKey)
+
+		got, err := parseTransferRequest(req)
+		if err != nil {
+			t.Errorf("body %s: error = %v, want none", body, err)
+		}
+		if got != want {
+			t.Errorf("body %s: got %+v, want %+v", body, got, want)
+		}
 	}
 }
 

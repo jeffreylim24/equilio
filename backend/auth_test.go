@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jeffreylim24/equilio/backend/db"
 )
 
@@ -74,6 +75,26 @@ func TestRequireMerchant(t *testing.T) {
 			}
 			if gotMerchant != tc.wantMerchant {
 				t.Errorf("merchant ID = %d, want %d", gotMerchant, tc.wantMerchant)
+			}
+		})
+	}
+}
+
+func TestIsOwnedBy(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		owner      pgtype.Int8
+		merchantID int64
+		want       bool
+	}{
+		{"owner", pgtype.Int8{Int64: 7, Valid: true}, 7, true},
+		{"another merchant", pgtype.Int8{Int64: 7, Valid: true}, 8, false},
+		// An empty owner reads as 0, so without the Valid check it would match merchant 0.
+		{"no owner", pgtype.Int8{}, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isOwnedBy(db.Account{MerchantID: tc.owner}, tc.merchantID); got != tc.want {
+				t.Errorf("isOwnedBy = %t, want %t", got, tc.want)
 			}
 		})
 	}
