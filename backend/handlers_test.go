@@ -14,6 +14,20 @@ import (
 	"github.com/jeffreylim24/equilio/backend/db"
 )
 
+// createAccount creates an account called name, owned by a new merchant of the same name
+// whose API key is name + "-key".
+func createAccount(t *testing.T, name string) db.Account {
+	t.Helper()
+	acc, err := db.New(testPool).CreateAccount(t.Context(), db.CreateAccountParams{
+		Name:       name,
+		MerchantID: createMerchant(t, name, name+"-key"),
+	})
+	if err != nil {
+		t.Fatalf("create account %s: %v", name, err)
+	}
+	return acc
+}
+
 // postTransfer sends POST /transfers with a fresh idempotency key, so every call is a new payment.
 func postTransfer(t *testing.T, srv *Server, from, to, amount int64) *httptest.ResponseRecorder {
 	t.Helper()
@@ -44,6 +58,7 @@ func TestCreateAccount_BlankName(t *testing.T) {
 	for _, name := range []string{"", " ", "\t", "\n"} {
 		t.Run(fmt.Sprintf("name=%q", name), func(t *testing.T) {
 			resetDB(t)
+			createMerchant(t, "Alice", "alice-key")
 
 			// json.Marshal escapes \t and \n; hand-built JSON would be invalid and
 			// get a 400 for the wrong reason.
@@ -52,8 +67,9 @@ func TestCreateAccount_BlankName(t *testing.T) {
 				t.Fatalf("marshal: %v", err)
 			}
 			req := httptest.NewRequest(http.MethodPost, "/accounts", bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer alice-key")
 			rec := httptest.NewRecorder()
-			srv.handleCreateAccount(rec, req)
+			srv.routes().ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusBadRequest {
 				t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
@@ -84,14 +100,16 @@ func TestCreateAccount_BlankName(t *testing.T) {
 func TestCreateAccount_StartsAtZero(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
+	createMerchant(t, "Alice", "alice-key")
 
 	payload, err := json.Marshal(map[string]string{"name": "Alice"})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
 	req := httptest.NewRequest(http.MethodPost, "/accounts", bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer alice-key")
 	rec := httptest.NewRecorder()
-	srv.handleCreateAccount(rec, req)
+	srv.routes().ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
@@ -121,16 +139,57 @@ func TestCreateAccount_StartsAtZero(t *testing.T) {
 	}
 }
 
+// TestCreateAccount_OwnedByCaller sends Bob's key with Alice's merchant ID in the body. The
+// owner must come from the key, or anyone could open accounts in Alice's name.
+func TestCreateAccount_OwnedByCaller(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	resetDB(t)
+	aliceID := createMerchant(t, "Alice", "alice-key")
+	bobID := createMerchant(t, "Bob", "bob-key")
+
+	payload, err := json.Marshal(map[string]any{"name": "Savings", "merchant_id": aliceID})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/accounts", bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer bob-key")
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+	var owner int64
+	err = testPool.QueryRow(t.Context(), "SELECT merchant_id FROM accounts WHERE NOT is_funding").Scan(&owner)
+	if err != nil {
+		t.Fatalf("read owner: %v", err)
+	}
+	if owner != bobID {
+		t.Errorf("owner = %d, want %d (Bob)", owner, bobID)
+	}
+}
+
+// TestCreateAccount_NoAPIKey checks the route itself is behind the API key check.
+func TestCreateAccount_NoAPIKey(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	resetDB(t)
+
+	req := httptest.NewRequest(http.MethodPost, "/accounts", bytes.NewReader([]byte(`{"name": "Alice"}`)))
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusUnauthorized, rec.Body.String())
+	}
+}
+
 // TestGetAccountByID_NotFound creates a decoy account so that a handler ignoring the
 // ID would return 200 instead of 404.
 func TestGetAccountByID_NotFound(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
 
-	existing, err := srv.queries.CreateAccount(t.Context(), "Decoy")
-	if err != nil {
-		t.Fatalf("create decoy account: %v", err)
-	}
+	existing := createAccount(t, "Decoy")
 	missing := existing.ID + 1
 
 	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/accounts/%d", missing), nil)
@@ -160,14 +219,8 @@ func TestCreateTransfer_AccountNotFound(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
 
-	gone, err := srv.queries.CreateAccount(t.Context(), "Gone")
-	if err != nil {
-		t.Fatalf("create account: %v", err)
-	}
-	existing, err := srv.queries.CreateAccount(t.Context(), "Existing")
-	if err != nil {
-		t.Fatalf("create account: %v", err)
-	}
+	gone := createAccount(t, "Gone")
+	existing := createAccount(t, "Existing")
 	// Deleted so there is a missing ID below the existing one; IDs are never reused.
 	if _, err := testPool.Exec(t.Context(), "DELETE FROM accounts WHERE id = $1", gone.ID); err != nil {
 		t.Fatalf("delete account %d: %v", gone.ID, err)
@@ -222,10 +275,7 @@ func TestCreateTransfer_FromFundingAccount(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	fundingID := resetDB(t)
 
-	merchant, err := srv.queries.CreateAccount(t.Context(), "Merchant")
-	if err != nil {
-		t.Fatalf("create merchant account: %v", err)
-	}
+	merchant := createAccount(t, "Merchant")
 
 	payload, err := json.Marshal(map[string]int64{
 		"from_account_id": fundingID,
@@ -268,14 +318,8 @@ func TestCreateTransfer_InsufficientBalance(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	fundingID := resetDB(t)
 
-	sender, err := srv.queries.CreateAccount(t.Context(), "Sender")
-	if err != nil {
-		t.Fatalf("create sender account: %v", err)
-	}
-	receiver, err := srv.queries.CreateAccount(t.Context(), "Receiver")
-	if err != nil {
-		t.Fatalf("create receiver account: %v", err)
-	}
+	sender := createAccount(t, "Sender")
+	receiver := createAccount(t, "Receiver")
 
 	// Seed through the funding account so the sender's 100 has ledger entries.
 	if rec := postTransfer(t, srv, fundingID, sender.ID, 100); rec.Code != http.StatusCreated {
@@ -331,14 +375,8 @@ func TestCreateTransfer_WritesBalancedEntries(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	fundingID := resetDB(t)
 
-	alice, err := srv.queries.CreateAccount(t.Context(), "Alice")
-	if err != nil {
-		t.Fatalf("create alice: %v", err)
-	}
-	bob, err := srv.queries.CreateAccount(t.Context(), "Bob")
-	if err != nil {
-		t.Fatalf("create bob: %v", err)
-	}
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
 
 	if rec := postTransfer(t, srv, fundingID, alice.ID, 1000); rec.Code != http.StatusCreated {
 		t.Fatalf("seed: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
@@ -348,7 +386,7 @@ func TestCreateTransfer_WritesBalancedEntries(t *testing.T) {
 	}
 
 	var transfers, entries, total int64
-	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers").Scan(&transfers)
+	err := testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers").Scan(&transfers)
 	if err != nil {
 		t.Fatalf("count transfers: %v", err)
 	}
@@ -396,21 +434,15 @@ func TestCreateTransfer_RollsBackWhenLastEntryFails(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	fundingID := resetDB(t)
 
-	sender, err := srv.queries.CreateAccount(t.Context(), "Sender")
-	if err != nil {
-		t.Fatalf("create sender account: %v", err)
-	}
-	receiver, err := srv.queries.CreateAccount(t.Context(), "Receiver")
-	if err != nil {
-		t.Fatalf("create receiver account: %v", err)
-	}
+	sender := createAccount(t, "Sender")
+	receiver := createAccount(t, "Receiver")
 	if rec := postTransfer(t, srv, fundingID, sender.ID, 100); rec.Code != http.StatusCreated {
 		t.Fatalf("seed: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
 	}
 
 	// Blocks positive entries, so the debit entry is written and the credit entry fails.
 	// Added after the seed, which writes a credit too; NOT VALID skips the seed's existing row.
-	_, err = testPool.Exec(t.Context(),
+	_, err := testPool.Exec(t.Context(),
 		"ALTER TABLE entries ADD CONSTRAINT test_block_credits CHECK (amount < 0) NOT VALID")
 	if err != nil {
 		t.Fatalf("add blocking constraint: %v", err)
@@ -472,17 +504,11 @@ func TestCreateTransfer_ConcurrentWithdrawals(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
 
-	from, err := srv.queries.CreateAccount(t.Context(), "Sender")
-	if err != nil {
-		t.Fatalf("create from account: %v", err)
-	}
-	to, err := srv.queries.CreateAccount(t.Context(), "Receiver")
-	if err != nil {
-		t.Fatalf("create to account: %v", err)
-	}
+	from := createAccount(t, "Sender")
+	to := createAccount(t, "Receiver")
 
 	// The API can't add money, so seed it directly.
-	_, err = testPool.Exec(t.Context(), "UPDATE accounts SET balance = $1 WHERE id = $2", 100, from.ID)
+	_, err := testPool.Exec(t.Context(), "UPDATE accounts SET balance = $1 WHERE id = $2", 100, from.ID)
 	if err != nil {
 		t.Fatalf("seed account %d: %v", from.ID, err)
 	}
@@ -555,14 +581,8 @@ func TestCreateTransfer_SameKeyConcurrent(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	fundingID := resetDB(t)
 
-	alice, err := srv.queries.CreateAccount(t.Context(), "Alice")
-	if err != nil {
-		t.Fatalf("create Alice account: %v", err)
-	}
-	bob, err := srv.queries.CreateAccount(t.Context(), "Bob")
-	if err != nil {
-		t.Fatalf("create Bob account: %v", err)
-	}
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
 	if rec := postTransfer(t, srv, fundingID, alice.ID, 100); rec.Code != http.StatusCreated {
 		t.Fatalf("seed Alice: status = %d, body %s", rec.Code, rec.Body)
 	}
@@ -648,14 +668,8 @@ func TestCreateTransfer_SameKeyDifferentBody(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	fundingID := resetDB(t)
 
-	alice, err := srv.queries.CreateAccount(t.Context(), "Alice")
-	if err != nil {
-		t.Fatalf("create Alice account: %v", err)
-	}
-	bob, err := srv.queries.CreateAccount(t.Context(), "Bob")
-	if err != nil {
-		t.Fatalf("create Bob account: %v", err)
-	}
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
 	if rec := postTransfer(t, srv, fundingID, alice.ID, 100); rec.Code != http.StatusCreated {
 		t.Fatalf("seed Alice: status = %d, body %s", rec.Code, rec.Body)
 	}
@@ -686,7 +700,7 @@ func TestCreateTransfer_SameKeyDifferentBody(t *testing.T) {
 	}
 
 	var n int64
-	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers WHERE from_account_id = $1", alice.ID).Scan(&n)
+	err := testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers WHERE from_account_id = $1", alice.ID).Scan(&n)
 	if err != nil {
 		t.Fatalf("count transfers: %v", err)
 	}
@@ -701,14 +715,8 @@ func TestCreateTransfer_FailedTransferFreesKey(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	fundingID := resetDB(t)
 
-	alice, err := srv.queries.CreateAccount(t.Context(), "Alice")
-	if err != nil {
-		t.Fatalf("create Alice account: %v", err)
-	}
-	bob, err := srv.queries.CreateAccount(t.Context(), "Bob")
-	if err != nil {
-		t.Fatalf("create Bob account: %v", err)
-	}
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
 
 	key := rand.Text()
 	if rec := postTransferWithKey(t, srv, key, alice.ID, bob.ID, 10); rec.Code != http.StatusConflict {
@@ -739,7 +747,7 @@ func TestCreateTransfer_FailedTransferFreesKey(t *testing.T) {
 	}
 
 	var n int64
-	err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers WHERE from_account_id = $1", alice.ID).Scan(&n)
+	err := testPool.QueryRow(t.Context(), "SELECT count(*) FROM transfers WHERE from_account_id = $1", alice.ID).Scan(&n)
 	if err != nil {
 		t.Fatalf("count transfers: %v", err)
 	}
@@ -754,14 +762,8 @@ func TestCreateTransfer_MissingKey(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	fundingID := resetDB(t)
 
-	alice, err := srv.queries.CreateAccount(t.Context(), "Alice")
-	if err != nil {
-		t.Fatalf("create Alice account: %v", err)
-	}
-	bob, err := srv.queries.CreateAccount(t.Context(), "Bob")
-	if err != nil {
-		t.Fatalf("create Bob account: %v", err)
-	}
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
 	if rec := postTransfer(t, srv, fundingID, alice.ID, 100); rec.Code != http.StatusCreated {
 		t.Fatalf("seed Alice: status = %d, body %s", rec.Code, rec.Body)
 	}
@@ -799,17 +801,11 @@ func TestCreateTransfer_Crossfire(t *testing.T) {
 	srv := &Server{queries: db.New(testPool), pool: testPool}
 	resetDB(t)
 
-	account_A, err := srv.queries.CreateAccount(t.Context(), "Alice")
-	if err != nil {
-		t.Fatalf("create Alice account: %v", err)
-	}
-	account_B, err := srv.queries.CreateAccount(t.Context(), "Bob")
-	if err != nil {
-		t.Fatalf("create Bob account: %v", err)
-	}
+	account_A := createAccount(t, "Alice")
+	account_B := createAccount(t, "Bob")
 
 	// The API can't add money, so seed it directly.
-	_, err = testPool.Exec(t.Context(), "UPDATE accounts SET balance = $1 WHERE id = $2", 1000, account_A.ID)
+	_, err := testPool.Exec(t.Context(), "UPDATE accounts SET balance = $1 WHERE id = $2", 1000, account_A.ID)
 	if err != nil {
 		t.Fatalf("seed account %d: %v", account_A.ID, err)
 	}

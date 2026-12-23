@@ -1,5 +1,6 @@
 -- name: CreateAccount :one
-INSERT INTO accounts (name) VALUES ($1)
+INSERT INTO accounts (name, merchant_id)
+VALUES (@name, @merchant_id::bigint)
 RETURNING *;
 
 -- name: GetAccountByID :one

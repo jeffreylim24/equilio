@@ -45,6 +45,37 @@ func TestLedgerAppendOnly(t *testing.T) {
 	}
 }
 
+// TestAccountOwnerRule inserts with direct SQL, because the API can't even attempt these rows.
+func TestAccountOwnerRule(t *testing.T) {
+	resetDB(t)
+	aliceID := createMerchant(t, "Alice", "alice-key")
+
+	cases := []struct {
+		name       string
+		isFunding  bool
+		merchantID *int64 // nil means no owner
+	}{
+		{"normal account without an owner", false, nil},
+		{"funding account with an owner", true, &aliceID},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := testPool.Exec(t.Context(),
+				"INSERT INTO accounts (name, is_funding, merchant_id) VALUES ('X', $1, $2)", tc.isFunding, tc.merchantID)
+
+			// The constraint's name, so a refusal for another reason can't pass.
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) {
+				t.Fatalf("want a Postgres error, got %v", err)
+			}
+			if pgErr.ConstraintName != "owner_unless_funding" {
+				t.Errorf("constraint = %q, want %q", pgErr.ConstraintName, "owner_unless_funding")
+			}
+		})
+	}
+}
+
 // TestReconcile_FindsPlantedDamage builds a clean ledger with two real transfers, plants one
 // kind of damage per case with direct SQL, and checks that exactly the checks meant to catch
 // it report it, with the right IDs and amounts.
@@ -64,12 +95,7 @@ func TestReconcile_FindsPlantedDamage(t *testing.T) {
 		{"extra entry on a transfer", func(t *testing.T, l ledger) Report {
 			// A third account: Alice and Bob already have an entry on this transfer, and the
 			// unique (transfer_id, account_id) constraint refuses a second one.
-			var carol int64
-			err := testPool.QueryRow(t.Context(),
-				"INSERT INTO accounts (name) VALUES ('Carol') RETURNING id").Scan(&carol)
-			if err != nil {
-				t.Fatalf("create carol: %v", err)
-			}
+			carol := createAccount(t, "Carol").ID
 			exec(t, "INSERT INTO entries (transfer_id, account_id, amount) VALUES ($1, $2, 50)", l.transfer, carol)
 			return Report{
 				UnbalancedTransfers: []db.ListUnbalancedTransfersRow{{TransferID: l.transfer, Total: 50}},
@@ -100,14 +126,8 @@ func TestReconcile_FindsPlantedDamage(t *testing.T) {
 			srv := &Server{queries: db.New(testPool), pool: testPool}
 			fundingID := resetDB(t)
 
-			alice, err := srv.queries.CreateAccount(t.Context(), "Alice")
-			if err != nil {
-				t.Fatalf("create alice: %v", err)
-			}
-			bob, err := srv.queries.CreateAccount(t.Context(), "Bob")
-			if err != nil {
-				t.Fatalf("create bob: %v", err)
-			}
+			alice := createAccount(t, "Alice")
+			bob := createAccount(t, "Bob")
 			if rec := postTransfer(t, srv, fundingID, alice.ID, 1000); rec.Code != http.StatusCreated {
 				t.Fatalf("seed: status = %d, want %d (body: %s)", rec.Code, http.StatusCreated, rec.Body.String())
 			}

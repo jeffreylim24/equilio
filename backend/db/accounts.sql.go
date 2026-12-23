@@ -13,7 +13,7 @@ const addAccountBalance = `-- name: AddAccountBalance :one
 UPDATE accounts
 SET balance = balance + $1
 WHERE id = $2
-RETURNING id, name, balance, is_funding
+RETURNING id, name, balance, is_funding, merchant_id
 `
 
 type AddAccountBalanceParams struct {
@@ -29,23 +29,31 @@ func (q *Queries) AddAccountBalance(ctx context.Context, arg AddAccountBalancePa
 		&i.Name,
 		&i.Balance,
 		&i.IsFunding,
+		&i.MerchantID,
 	)
 	return i, err
 }
 
 const createAccount = `-- name: CreateAccount :one
-INSERT INTO accounts (name) VALUES ($1)
-RETURNING id, name, balance, is_funding
+INSERT INTO accounts (name, merchant_id)
+VALUES ($1, $2::bigint)
+RETURNING id, name, balance, is_funding, merchant_id
 `
 
-func (q *Queries) CreateAccount(ctx context.Context, name string) (Account, error) {
-	row := q.db.QueryRow(ctx, createAccount, name)
+type CreateAccountParams struct {
+	Name       string `json:"name"`
+	MerchantID int64  `json:"merchant_id"`
+}
+
+func (q *Queries) CreateAccount(ctx context.Context, arg CreateAccountParams) (Account, error) {
+	row := q.db.QueryRow(ctx, createAccount, arg.Name, arg.MerchantID)
 	var i Account
 	err := row.Scan(
 		&i.ID,
 		&i.Name,
 		&i.Balance,
 		&i.IsFunding,
+		&i.MerchantID,
 	)
 	return i, err
 }
@@ -54,7 +62,7 @@ const deductAccountBalance = `-- name: DeductAccountBalance :one
 UPDATE accounts
 SET balance = balance - $1
 WHERE id = $2
-RETURNING id, name, balance, is_funding
+RETURNING id, name, balance, is_funding, merchant_id
 `
 
 type DeductAccountBalanceParams struct {
@@ -70,12 +78,13 @@ func (q *Queries) DeductAccountBalance(ctx context.Context, arg DeductAccountBal
 		&i.Name,
 		&i.Balance,
 		&i.IsFunding,
+		&i.MerchantID,
 	)
 	return i, err
 }
 
 const getAccountByID = `-- name: GetAccountByID :one
-SELECT id, name, balance, is_funding FROM accounts
+SELECT id, name, balance, is_funding, merchant_id FROM accounts
 WHERE id = $1
 `
 
@@ -87,12 +96,13 @@ func (q *Queries) GetAccountByID(ctx context.Context, id int64) (Account, error)
 		&i.Name,
 		&i.Balance,
 		&i.IsFunding,
+		&i.MerchantID,
 	)
 	return i, err
 }
 
 const getAccountByIDForUpdate = `-- name: GetAccountByIDForUpdate :one
-SELECT id, name, balance, is_funding FROM accounts
+SELECT id, name, balance, is_funding, merchant_id FROM accounts
 WHERE id = $1
 FOR UPDATE
 `
@@ -105,6 +115,7 @@ func (q *Queries) GetAccountByIDForUpdate(ctx context.Context, id int64) (Accoun
 		&i.Name,
 		&i.Balance,
 		&i.IsFunding,
+		&i.MerchantID,
 	)
 	return i, err
 }

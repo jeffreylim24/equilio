@@ -9,10 +9,11 @@ import (
 )
 
 type Account struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	Balance   int64  `json:"balance"`
-	IsFunding bool   `json:"is_funding"`
+	ID         int64       `json:"id"`
+	Name       string      `json:"name"`
+	Balance    int64       `json:"balance"`
+	IsFunding  bool        `json:"is_funding"`
+	MerchantID pgtype.Int8 `json:"merchant_id"`
 }
 
 type Entry struct {

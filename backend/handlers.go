@@ -44,9 +44,9 @@ func sendInternalError(w http.ResponseWriter, label string, err error) {
 }
 
 // handleCreateAccount handles POST /accounts. The body is {"name": "..."};
-// it returns 201 with the new account. Balance always starts at 0: the API
-// never creates money.
-func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
+// it returns 201 with the new account, owned by the calling merchant. Balance
+// always starts at 0: the API never creates money.
+func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, merchantID int64) {
 	var req struct {
 		Name string `json:"name"`
 	}
@@ -62,7 +62,10 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	account, err := s.queries.CreateAccount(r.Context(), req.Name)
+	account, err := s.queries.CreateAccount(r.Context(), db.CreateAccountParams{
+		Name:       req.Name,
+		MerchantID: merchantID,
+	})
 	if err != nil {
 		sendInternalError(w, "create account", err)
 		return
