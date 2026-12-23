@@ -62,6 +62,24 @@ func checkLedgerClean(t *testing.T) {
 	}
 }
 
+// failCommits makes every transaction that writes a ledger entry fail at COMMIT, after all its
+// statements have succeeded. Call it after seeding, because a deposit writes entries too.
+func failCommits(t *testing.T) {
+	t.Helper()
+	exec(t, `CREATE FUNCTION test_fail_commit() RETURNS trigger LANGUAGE plpgsql
+		AS $$ BEGIN RAISE EXCEPTION 'commit blocked by test'; END $$`)
+	t.Cleanup(func() {
+		// Not t.Context(): it is already canceled when cleanup runs. CASCADE drops the trigger.
+		_, err := testPool.Exec(context.Background(), "DROP FUNCTION test_fail_commit CASCADE")
+		if err != nil {
+			t.Errorf("drop commit trigger: %v", err)
+		}
+	})
+	// INITIALLY DEFERRED moves the check from the INSERT to the COMMIT.
+	exec(t, `CREATE CONSTRAINT TRIGGER test_fail_commit AFTER INSERT ON entries
+		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_fail_commit()`)
+}
+
 // postTransfer sends POST /transfers with a fresh idempotency key, so every call is a new payment.
 // caller is the merchant's name, as given to createAccount.
 func postTransfer(t *testing.T, srv *Server, caller string, from, to, amount int64) *httptest.ResponseRecorder {
@@ -601,6 +619,25 @@ func TestCreateTransfer_RollsBackWhenLastEntryFails(t *testing.T) {
 			t.Errorf("%s = %d, want %d (the seed only)", c.table, n, c.want)
 		}
 	}
+}
+
+// TestCreateTransfer_CommitFails lets every write succeed and then fails the COMMIT. The
+// response must be a 500: a 201 would tell the merchant that money moved when none did.
+func TestCreateTransfer_CommitFails(t *testing.T) {
+	srv := &Server{queries: db.New(testPool), pool: testPool}
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 100)
+	failCommits(t)
+
+	rec := postTransfer(t, srv, "Alice", alice.ID, bob.ID, 30)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want %d (body: %s)", rec.Code, http.StatusInternalServerError, rec.Body.String())
+	}
+	checkBalances(t, map[int64]int64{fundingID: -100, alice.ID: 100, bob.ID: 0})
+	checkLedgerClean(t)
 }
 
 // TestCreateTransfer_ConcurrentWithdrawals sends 50 simultaneous 10-cent transfers from an

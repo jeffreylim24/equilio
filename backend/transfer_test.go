@@ -30,3 +30,17 @@ func TestDeposit_AccountNotFound(t *testing.T) {
 	}
 	checkBalances(t, map[int64]int64{fundingID: 0})
 }
+
+// TestDeposit_CommitFails checks that a deposit whose COMMIT fails returns an error, so the
+// caller can't take it for money that arrived.
+func TestDeposit_CommitFails(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	failCommits(t)
+
+	if _, err := deposit(t.Context(), testPool, alice.ID, 500); err == nil {
+		t.Error("deposit returned no error, want the commit failure")
+	}
+	checkBalances(t, map[int64]int64{fundingID: 0, alice.ID: 0})
+	checkLedgerClean(t)
+}
