@@ -14,5 +14,8 @@ CREATE UNIQUE INDEX one_funding_account
 ON accounts (is_funding)
 WHERE is_funding;
 
+-- The one account money enters through; deposits fail without it.
+INSERT INTO accounts (name, is_funding) VALUES ('Funding', true);
+
 -- +goose Down
 DROP TABLE accounts;
