@@ -24,6 +24,15 @@ type Entry struct {
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
 
+type Event struct {
+	ID          int64              `json:"id"`
+	TransferID  int64              `json:"transfer_id"`
+	Type        string             `json:"type"`
+	Payload     []byte             `json:"payload"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	ProcessedAt pgtype.Timestamptz `json:"processed_at"`
+}
+
 type IdempotencyKey struct {
 	MerchantID     int64              `json:"merchant_id"`
 	IdempotencyKey string             `json:"idempotency_key"`
