@@ -57,6 +57,12 @@ func expireLeases(t *testing.T) {
 	exec(t, "UPDATE deliveries SET locked_until = now() - interval '1 second' WHERE status = 'processing'")
 }
 
+// makeDue ends the wait of every scheduled retry.
+func makeDue(t *testing.T) {
+	t.Helper()
+	exec(t, "UPDATE deliveries SET next_attempt_at = now()")
+}
+
 func TestClaimNextDelivery_ReturnsWhatToSend(t *testing.T) {
 	createDeliveries(t, "alice-shop")
 
@@ -151,7 +157,19 @@ func TestLease_OldWorkerCantFinish(t *testing.T) {
 	newClaim := claim(t, q, 1)
 
 	markDelivered(t, oldClaim, 0)
+	for _, attempts := range []int32{1, maxAttempts} { // one schedules a retry, the other gives up
+		oldClaim.Attempts = attempts
+		rows, err := recordResult(t.Context(), q, oldClaim, errors.New("merchant failed"))
+		if rows != 0 || err != nil {
+			t.Errorf("old worker's failure on attempt %d changed %d rows (error %v), want 0", attempts, rows, err)
+		}
+	}
+	checkDeliveryStatus(t, "processing")
 	checkNothingToClaim(t)
+
+	if newClaim.Attempts != 2 {
+		t.Errorf("attempts = %d, want 2: the one that crashed counts too", newClaim.Attempts)
+	}
 	markDelivered(t, newClaim, 1)
 }
 
@@ -231,13 +249,13 @@ func TestDeliverNext_SendsEvent(t *testing.T) {
 }
 
 // TestDeliverNext_NotDelivered checks every way a merchant can fail to accept a delivery. It must
-// not count as delivered, and must be free again once the lease runs out.
+// not count as delivered, must wait before the next try, and must be free again after that.
 func TestDeliverNext_NotDelivered(t *testing.T) {
 	cases := []struct {
 		name    string
 		handler http.HandlerFunc
 	}{
-		{"server error", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }},
+		{"server error", answer500},
 		{"redirect to a page that works", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/works" {
 				http.Redirect(w, r, "/works", http.StatusFound)
@@ -261,8 +279,9 @@ func TestDeliverNext_NotDelivered(t *testing.T) {
 				t.Errorf("deliverNext = %t, %v, want true and an error", found, err)
 			}
 
-			checkDeliveryStatus(t, "processing")
-			expireLeases(t)
+			checkDeliveryStatus(t, "pending")
+			checkNothingToClaim(t)
+			makeDue(t)
 			claim(t, db.New(testPool), 1)
 		})
 	}
@@ -291,6 +310,101 @@ func TestDeliverNext_MarkFails(t *testing.T) {
 	checkDeliveryStatus(t, "delivered")
 	if n := received.Load(); n != 2 {
 		t.Errorf("merchant received the event %d times, want 2", n)
+	}
+}
+
+// TestDeliverNext_ScheduleFails breaks the database after the merchant has failed. The retry can't
+// be scheduled, so the lease has to bring the delivery back.
+func TestDeliverNext_ScheduleFails(t *testing.T) {
+	createDeliveries(t, startMerchant(t, answer500))
+
+	t.Run("fault", func(t *testing.T) { // its own subtest, so the fault is repaired when it ends
+		injectFault(t,
+			"ALTER TABLE deliveries ADD CONSTRAINT test_block_retry CHECK (status <> 'pending') NOT VALID",
+			"ALTER TABLE deliveries DROP CONSTRAINT test_block_retry")
+		if found, err := deliverNext(t.Context(), testPool, newWebhookClient()); found || err == nil {
+			t.Errorf("deliverNext = %t, %v, want false and an error", found, err)
+		}
+	})
+
+	checkDeliveryStatus(t, "processing")
+	expireLeases(t)
+	claim(t, db.New(testPool), 1)
+}
+
+// answer500 is a merchant whose server always fails.
+func answer500(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
+
+func TestRetryWait(t *testing.T) {
+	want := map[int32]time.Duration{
+		1:  10 * time.Second,
+		2:  20 * time.Second,
+		3:  40 * time.Second,
+		12: 20480 * time.Second, // 5 h 41 min, the last one under the limit
+		13: 6 * time.Hour,
+		14: 6 * time.Hour,
+	}
+	for attempt, wait := range want {
+		if got := retryWait(attempt); got != wait {
+			t.Errorf("wait after attempt %d = %v, want %v", attempt, got, wait)
+		}
+	}
+}
+
+// TestDeliverNext_WaitsLonger fails the third attempt, which must be followed by a 40 second wait.
+func TestDeliverNext_WaitsLonger(t *testing.T) {
+	createDeliveries(t, startMerchant(t, answer500))
+	exec(t, "UPDATE deliveries SET attempts = 2")
+
+	deliverNext(t.Context(), testPool, newWebhookClient())
+
+	wait := queryInt(t, "SELECT ceil(extract(epoch FROM next_attempt_at - now()))::int FROM deliveries")
+	if wait < 35 || wait > 40 { // a little time has passed since it was scheduled
+		t.Errorf("next attempt in %d seconds, want 40", wait)
+	}
+}
+
+// TestDeliverNext_GivesUp fails attempts 22 and 23. Only the last one may give up, and after that
+// the delivery must never be sent again by itself.
+func TestDeliverNext_GivesUp(t *testing.T) {
+	createDeliveries(t, startMerchant(t, answer500))
+	exec(t, "UPDATE deliveries SET attempts = 21")
+
+	deliverNext(t.Context(), testPool, newWebhookClient())
+	checkDeliveryStatus(t, "pending")
+
+	makeDue(t)
+	deliverNext(t.Context(), testPool, newWebhookClient())
+	checkDeliveryStatus(t, "failed")
+
+	makeDue(t)
+	exec(t, "UPDATE deliveries SET locked_until = now() - interval '1 second'")
+	checkNothingToClaim(t)
+}
+
+// TestDeliverNext_RejectedMessageStepsAside: Bob's server refuses his first event every time. His
+// second one must still arrive.
+func TestDeliverNext_RejectedMessageStepsAside(t *testing.T) {
+	resetDB(t)
+	bob := createAccount(t, "Bob")
+	addEndpoint(t, bob, startMerchant(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ ID int64 }
+		if json.NewDecoder(r.Body).Decode(&body); body.ID == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	for range 2 {
+		seed(t, bob.ID, 100)
+		relayOne(t, true)
+	}
+
+	for range 2 {
+		deliverNext(t.Context(), testPool, newWebhookClient())
+	}
+
+	checkDeliveryStatus(t, "pending")
+	if n := queryInt(t, "SELECT count(*) FROM deliveries WHERE id = 2 AND status = 'delivered'"); n != 1 {
+		t.Error("delivery 2 was not delivered, want it to go ahead of the rejected one")
 	}
 }
 

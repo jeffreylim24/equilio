@@ -4,10 +4,12 @@ CREATE TABLE deliveries (
   event_id              BIGINT NOT NULL REFERENCES events(id),
   webhook_endpoint_id   BIGINT NOT NULL REFERENCES webhook_endpoints(id),
   status                TEXT NOT NULL DEFAULT 'pending',
+  attempts              INT NOT NULL DEFAULT 0,
+  next_attempt_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
   locked_until          TIMESTAMPTZ,
   lease_id              UUID,
   created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT status_valid                CHECK (status IN ('pending', 'processing', 'delivered')),
+  CONSTRAINT status_valid                CHECK (status IN ('pending', 'processing', 'delivered', 'failed')),
   -- Without an end time, a crashed worker's delivery would stay claimed forever.
   CONSTRAINT processing_has_lease        CHECK (status <> 'processing' OR (locked_until IS NOT NULL AND lease_id IS NOT NULL)),
   CONSTRAINT one_delivery_per_endpoint   UNIQUE (event_id, webhook_endpoint_id)

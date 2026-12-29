@@ -22,6 +22,12 @@ const (
 	// leaseDuration must be well over sendTimeout, or a second worker would send a delivery that
 	// the first is still waiting on.
 	leaseDuration = 30 * time.Second
+
+	// With these waits, the last attempt is about 3 days after the first, so a merchant whose
+	// server breaks on a Friday evening can still fix it on Monday.
+	maxAttempts = 23
+	firstWait   = 10 * time.Second
+	longestWait = 6 * time.Hour
 )
 
 // runWorkers sends deliveries, up to workerCount at a time, until ctx is canceled.
@@ -51,11 +57,11 @@ func newWebhookClient() *http.Client {
 	}
 }
 
-// deliverNext claims the next free delivery, sends it, and marks it as delivered. It returns
-// false if none was free or the database failed.
+// deliverNext claims the next delivery that is due, sends it, and records the result. It returns
+// false if none was due or the database failed.
 //
-// If sending fails it returns true and the error, and leaves the delivery claimed. It is free
-// again when the lease runs out.
+// If sending fails it returns true and the error, with a retry scheduled unless that was the last
+// attempt. If recording fails, the delivery is sent again once the lease runs out.
 func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client) (bool, error) {
 	// No transaction around all this: it would hold a database connection for as long as the
 	// merchant's server takes to answer, and slow servers could use up the pool.
@@ -69,18 +75,40 @@ func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client) (
 		return false, fmt.Errorf("claim next delivery: %w", err)
 	}
 
-	if err := sendWebhook(ctx, client, delivery); err != nil {
-		return true, fmt.Errorf("send delivery %d: %w", delivery.ID, err)
-	}
-
-	rows, err := q.MarkDelivered(ctx, db.MarkDeliveredParams{ID: delivery.ID, LeaseID: delivery.LeaseID})
+	sendErr := sendWebhook(ctx, client, delivery)
+	rows, err := recordResult(ctx, q, delivery, sendErr)
 	if err != nil {
-		return false, fmt.Errorf("mark delivery %d delivered: %w", delivery.ID, err)
+		return false, fmt.Errorf("record result of delivery %d (send error: %v): %w", delivery.ID, sendErr, err)
 	}
 	if rows == 0 {
-		log.Printf("worker: delivery %d was claimed by another worker before it was marked delivered", delivery.ID)
+		log.Printf("worker: delivery %d was claimed by another worker before its result was recorded", delivery.ID)
+	}
+	if sendErr != nil {
+		return true, fmt.Errorf("send delivery %d, attempt %d of %d: %w", delivery.ID, delivery.Attempts, maxAttempts, sendErr)
 	}
 	return true, nil
+}
+
+// recordResult marks a delivery as delivered, schedules a retry, or gives up after the last
+// attempt. It returns 0 if another worker has claimed the delivery since, and changes nothing.
+func recordResult(ctx context.Context, q *db.Queries, delivery db.ClaimNextDeliveryRow, sendErr error) (int64, error) {
+	if sendErr == nil {
+		return q.MarkDelivered(ctx, db.MarkDeliveredParams{ID: delivery.ID, LeaseID: delivery.LeaseID})
+	}
+	if delivery.Attempts >= maxAttempts {
+		return q.MarkFailed(ctx, db.MarkFailedParams{ID: delivery.ID, LeaseID: delivery.LeaseID})
+	}
+	return q.ScheduleRetry(ctx, db.ScheduleRetryParams{
+		ID:          delivery.ID,
+		LeaseID:     delivery.LeaseID,
+		WaitSeconds: retryWait(delivery.Attempts).Seconds(),
+	})
+}
+
+// retryWait returns how long to wait after the given failed attempt, the first being 1. It
+// doubles each time, up to longestWait.
+func retryWait(attempt int32) time.Duration {
+	return min(firstWait<<(attempt-1), longestWait)
 }
 
 // webhookBody is the JSON that merchants receive. ID is the same every time an event is sent, so
