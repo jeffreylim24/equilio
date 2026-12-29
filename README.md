@@ -155,6 +155,7 @@ Known limits for now:
 
 ```
 equilio/
+├── .github/workflows/ci.yml     checks that run on every push
 ├── docker-compose.yml           Postgres 17 for local development and tests
 ├── docker/initdb/               creates the test database on first start
 └── backend/
