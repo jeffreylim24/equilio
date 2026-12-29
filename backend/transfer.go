@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -51,7 +52,9 @@ func lockAccounts(ctx context.Context, q *db.Queries, fromID, toID int64) (from,
 	return from, to, err
 }
 
-// moveMoney updates both balances and records the transfer with its two ledger entries.
+// moveMoney updates both balances, records the transfer with its two ledger entries, and saves
+// the event that merchants will be told about.
+//
 // q must be in a transaction that has locked both accounts, and the caller must already
 // have checked that the from account may send this amount.
 func moveMoney(ctx context.Context, q *db.Queries, fromID, toID, amount int64) (db.Transfer, error) {
@@ -77,7 +80,29 @@ func moveMoney(ctx context.Context, q *db.Queries, fromID, toID, amount int64) (
 	if _, err := q.CreateEntry(ctx, db.CreateEntryParams{TransferID: transfer.ID, AccountID: toID, Amount: amount}); err != nil {
 		return db.Transfer{}, fmt.Errorf("create to entry: %w", err)
 	}
+
+	if err := saveEvent(ctx, q, transfer); err != nil {
+		return db.Transfer{}, err
+	}
 	return transfer, nil
+}
+
+// saveEvent saves the transfer.created event for a transfer. q must be in the transfer's
+// transaction, so that both are saved or neither is.
+func saveEvent(ctx context.Context, q *db.Queries, transfer db.Transfer) error {
+	payload, err := json.Marshal(transfer)
+	if err != nil {
+		return fmt.Errorf("marshal transfer: %w", err)
+	}
+	err = q.CreateEvent(ctx, db.CreateEventParams{
+		TransferID: transfer.ID,
+		Type:       "transfer.created",
+		Payload:    payload,
+	})
+	if err != nil {
+		return fmt.Errorf("create event: %w", err)
+	}
+	return nil
 }
 
 // deposit brings amount cents into the system: a transfer from the funding account to

@@ -374,7 +374,7 @@ func TestCreateTransfer_WritesBalancedEntries(t *testing.T) {
 	checkLedgerClean(t)
 }
 
-// TestCreateTransfer_RollsBackWhenLastEntryFails forces the credit entry, the last write of
+// TestCreateTransfer_RollsBackWhenLastEntryFails forces the credit entry, the last ledger write of
 // a transfer, to fail. Both balance updates, the transfer row and the debit entry have run by
 // then, and none of them may stick.
 func TestCreateTransfer_RollsBackWhenLastEntryFails(t *testing.T) {

@@ -109,8 +109,8 @@ func injectFault(t *testing.T, breakSQL, repairSQL string) {
 	})
 }
 
-// blockCredits makes the credit entry, the last write of a transfer or deposit, fail. Everything
-// before it, including the debit entry, still succeeds. Call it after seeding, because a deposit
+// blockCredits makes the credit entry, the last ledger write of a transfer or deposit, fail.
+// Everything before it, including the debit entry, still succeeds. Call it after seeding, because a deposit
 // writes a credit too.
 func blockCredits(t *testing.T) {
 	t.Helper()

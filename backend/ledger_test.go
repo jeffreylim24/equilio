@@ -71,3 +71,22 @@ func TestAccountOwnerRule(t *testing.T) {
 		})
 	}
 }
+
+// TestEvents_OnePerTransferAndType saves a second event for the same transfer. The two would
+// have different IDs, so the merchant couldn't tell that they are the same payment.
+func TestEvents_OnePerTransferAndType(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	seed(t, alice.ID, 500) // saves the first event
+
+	_, err := testPool.Exec(t.Context(),
+		"INSERT INTO events (transfer_id, type, payload) SELECT transfer_id, type, payload FROM events")
+
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		t.Fatalf("want a Postgres error, got %v", err)
+	}
+	if pgErr.ConstraintName != "one_event_per_type" {
+		t.Errorf("constraint = %q, want %q", pgErr.ConstraintName, "one_event_per_type")
+	}
+}
