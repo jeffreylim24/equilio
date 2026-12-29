@@ -56,3 +56,10 @@ type Transfer struct {
 	Amount        int64              `json:"amount"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 }
+
+type WebhookEndpoint struct {
+	ID         int64              `json:"id"`
+	MerchantID int64              `json:"merchant_id"`
+	Url        string             `json:"url"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
