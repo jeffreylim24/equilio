@@ -1,35 +1,12 @@
 package main
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
-
-// checkSignature verifies an Equilio-Signature header the way a merchant would, without using
-// our signing code. The time must be about now.
-func checkSignature(t *testing.T, header, secret string, body []byte) {
-	t.Helper()
-	var sentAt int64
-	var signature string
-	if _, err := fmt.Sscanf(header, "t=%d,v1=%s", &sentAt, &signature); err != nil {
-		t.Fatalf("parse signature header %q: %v", header, err)
-	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(fmt.Sprint(sentAt) + "." + string(body)))
-	if want := hex.EncodeToString(mac.Sum(nil)); signature != want {
-		t.Errorf("signature = %s, want %s", signature, want)
-	}
-	if age := time.Since(time.Unix(sentAt, 0)); age < 0 || age > time.Minute {
-		t.Errorf("signed %v ago, want just now", age)
-	}
-}
 
 // TestSignatureHeader compares with a value made by another program:
 //

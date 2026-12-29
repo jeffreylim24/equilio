@@ -238,7 +238,9 @@ func TestDeliverNext_SendsEvent(t *testing.T) {
 	if got.ID != 1 || got.Type != "transfer.created" || got.Data.ID != 1 || got.Data.Amount != 500 {
 		t.Errorf("body = %s, want event 1, transfer.created, transfer 1 of 500", body)
 	}
-	checkSignature(t, signature, webhookSecret(url), body)
+	if err := verifyWebhook(webhookSecret(url), signature, body, time.Now()); err != nil {
+		t.Errorf("verify signature %q: %v", signature, err)
+	}
 	if openConns != 0 {
 		t.Errorf("%d database connections in use while waiting for the merchant, want 0", openConns)
 	}
