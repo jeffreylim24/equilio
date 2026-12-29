@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -351,16 +352,28 @@ func TestRetryWait(t *testing.T) {
 	}
 }
 
-// TestDeliverNext_WaitsLonger fails the third attempt, which must be followed by a 40 second wait.
-func TestDeliverNext_WaitsLonger(t *testing.T) {
-	createDeliveries(t, startMerchant(t, answer500))
+// TestDeliverNext_SpreadsRetries fails the third attempt of ten deliveries. Each must wait 40
+// seconds plus up to half of that again, and they must not all come back together.
+func TestDeliverNext_SpreadsRetries(t *testing.T) {
+	platform := startMerchant(t, answer500)
+	var urls []string
+	for i := range 10 {
+		urls = append(urls, fmt.Sprintf("%s/shop-%d", platform, i))
+	}
+	createDeliveries(t, urls...)
 	exec(t, "UPDATE deliveries SET attempts = 2")
 
-	deliverNext(t.Context(), testPool, newWebhookClient())
+	for range urls {
+		deliverNext(t.Context(), testPool, newWebhookClient())
+	}
 
-	wait := queryInt(t, "SELECT ceil(extract(epoch FROM next_attempt_at - now()))::int FROM deliveries")
-	if wait < 35 || wait > 40 { // a little time has passed since it was scheduled
-		t.Errorf("next attempt in %d seconds, want 40", wait)
+	shortest := queryInt(t, "SELECT ceil(extract(epoch FROM min(next_attempt_at) - now()))::int FROM deliveries")
+	longest := queryInt(t, "SELECT ceil(extract(epoch FROM max(next_attempt_at) - now()))::int FROM deliveries")
+	if shortest < 35 || longest > 60 { // a little time has passed since they were scheduled
+		t.Errorf("retries due in %d to %d seconds, want 40 to 60", shortest, longest)
+	}
+	if longest-shortest < 2 {
+		t.Errorf("retries due in %d to %d seconds, want them spread out", shortest, longest)
 	}
 }
 

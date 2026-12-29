@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"sync"
 	"time"
@@ -101,7 +102,7 @@ func recordResult(ctx context.Context, q *db.Queries, delivery db.ClaimNextDeliv
 	return q.ScheduleRetry(ctx, db.ScheduleRetryParams{
 		ID:          delivery.ID,
 		LeaseID:     delivery.LeaseID,
-		WaitSeconds: retryWait(delivery.Attempts).Seconds(),
+		WaitSeconds: withJitter(retryWait(delivery.Attempts)).Seconds(),
 	})
 }
 
@@ -109,6 +110,12 @@ func recordResult(ctx context.Context, q *db.Queries, delivery db.ClaimNextDeliv
 // doubles each time, up to longestWait.
 func retryWait(attempt int32) time.Duration {
 	return min(firstWait<<(attempt-1), longestWait)
+}
+
+// withJitter adds up to half of wait again, at random. Without it, deliveries that failed together,
+// such as when a platform hosting many merchants goes down, would all come back together too.
+func withJitter(wait time.Duration) time.Duration {
+	return wait + rand.N(wait/2)
 }
 
 // webhookBody is the JSON that merchants receive. ID is the same every time an event is sent, so
