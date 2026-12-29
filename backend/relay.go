@@ -4,39 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jeffreylim24/equilio/backend/db"
 )
 
-// relayPause is how long the relay waits when there is nothing to do or something went wrong.
-const relayPause = time.Second
-
-// runRelay handles events until ctx is canceled. It goes through a backlog without pausing.
+// runRelay handles events until ctx is canceled.
 //
 // It can be stopped at any moment, even by a crash: an unfinished event stays unprocessed, and
 // the next relay to look picks it up.
 func runRelay(ctx context.Context, pool *pgxpool.Pool) {
-	for ctx.Err() == nil {
-		handled, err := relayNextEvent(ctx, pool)
-		if err != nil {
-			log.Printf("relay: %v", err)
-		}
-		if !handled {
-			pause(ctx, relayPause)
-		}
-	}
-}
-
-// pause waits for d, or until ctx is canceled.
-func pause(ctx context.Context, d time.Duration) {
-	select {
-	case <-time.After(d):
-	case <-ctx.Done():
-	}
+	runLoop(ctx, "relay", func(ctx context.Context) (bool, error) {
+		return relayNextEvent(ctx, pool)
+	})
 }
 
 // relayNextEvent takes the oldest event nobody has handled yet and creates a delivery for each

@@ -10,7 +10,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jeffreylim24/equilio/backend/db"
 )
 
@@ -228,4 +230,70 @@ func errorMessage(t *testing.T, rec *httptest.ResponseRecorder) string {
 		t.Errorf("no error message in body %s", rec.Body.String())
 	}
 	return msg
+}
+
+// addEndpoint registers a webhook URL for the merchant that owns acc.
+func addEndpoint(t *testing.T, acc db.Account, url string) {
+	t.Helper()
+	exec(t, "INSERT INTO webhook_endpoints (merchant_id, url) VALUES ($1, $2)", acc.MerchantID, url)
+}
+
+// relayOne runs relayNextEvent and checks whether it found an event.
+func relayOne(t *testing.T, wantHandled bool) {
+	t.Helper()
+	// The timeout turns waiting for another relay's lock into a failure instead of a hang.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	handled, err := relayNextEvent(ctx, testPool)
+	if err != nil {
+		t.Fatalf("relayNextEvent: %v", err)
+	}
+	if handled != wantHandled {
+		t.Fatalf("relayNextEvent handled an event = %t, want %t", handled, wantHandled)
+	}
+}
+
+// startLoop runs a background loop (runRelay or runWorkers) until the test ends, and checks that
+// it stops when told to.
+func startLoop(t *testing.T, run func(context.Context, *pgxpool.Pool)) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		run(ctx, testPool)
+		close(stopped)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-stopped:
+		case <-time.After(loopPause / 2): // less than a pause, so it can't just be sleeping it off
+			t.Error("loop did not stop when its context was canceled")
+		}
+	})
+}
+
+// queryInt runs a query that returns a single number.
+func queryInt(t *testing.T, sql string) (n int) {
+	t.Helper()
+	if err := testPool.QueryRow(t.Context(), sql).Scan(&n); err != nil {
+		t.Fatalf("query %q: %v", sql, err)
+	}
+	return n
+}
+
+// waitFor runs a query until it returns want, and fails the test if that takes over 5 seconds.
+func waitFor(t *testing.T, sql string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := queryInt(t, sql)
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%q = %d after 5 seconds, want %d", sql, got, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
