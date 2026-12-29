@@ -31,7 +31,7 @@ WHERE deliveries.id = (
   )
   AND events.id = deliveries.event_id
   AND webhook_endpoints.id = deliveries.webhook_endpoint_id
-RETURNING deliveries.id, deliveries.lease_id, webhook_endpoints.url,
+RETURNING deliveries.id, deliveries.lease_id, webhook_endpoints.url, webhook_endpoints.secret,
   events.id AS event_id, events.type AS event_type, events.payload
 `
 
@@ -39,6 +39,7 @@ type ClaimNextDeliveryRow struct {
 	ID        int64       `json:"id"`
 	LeaseID   pgtype.UUID `json:"lease_id"`
 	Url       string      `json:"url"`
+	Secret    string      `json:"secret"`
 	EventID   int64       `json:"event_id"`
 	EventType string      `json:"event_type"`
 	Payload   []byte      `json:"payload"`
@@ -57,6 +58,7 @@ func (q *Queries) ClaimNextDelivery(ctx context.Context, leaseSeconds float64) (
 		&i.ID,
 		&i.LeaseID,
 		&i.Url,
+		&i.Secret,
 		&i.EventID,
 		&i.EventType,
 		&i.Payload,

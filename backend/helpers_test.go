@@ -232,10 +232,16 @@ func errorMessage(t *testing.T, rec *httptest.ResponseRecorder) string {
 	return msg
 }
 
+// webhookSecret returns the signing secret that addEndpoint gives a URL. Every URL has its own.
+func webhookSecret(url string) string {
+	return "whsec_only-for-tests-and-long-enough-" + url
+}
+
 // addEndpoint registers a webhook URL for the merchant that owns acc.
 func addEndpoint(t *testing.T, acc db.Account, url string) {
 	t.Helper()
-	exec(t, "INSERT INTO webhook_endpoints (merchant_id, url) VALUES ($1, $2)", acc.MerchantID, url)
+	exec(t, "INSERT INTO webhook_endpoints (merchant_id, url, secret) VALUES ($1, $2, $3)",
+		acc.MerchantID, url, webhookSecret(url))
 }
 
 // relayOne runs relayNextEvent and checks whether it found an event.

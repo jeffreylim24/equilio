@@ -188,15 +188,17 @@ func checkDeliveryStatus(t *testing.T, want string) {
 }
 
 func TestDeliverNext_SendsEvent(t *testing.T) {
-	var method, contentType string
+	var method, contentType, signature string
 	var body []byte
 	var openConns int32
-	createDeliveries(t, startMerchant(t, func(w http.ResponseWriter, r *http.Request) {
+	url := startMerchant(t, func(w http.ResponseWriter, r *http.Request) {
 		method, contentType = r.Method, r.Header.Get("Content-Type")
+		signature = r.Header.Get("Equilio-Signature")
 		body, _ = io.ReadAll(r.Body)
 		openConns = testPool.Stat().AcquiredConns()
 		w.WriteHeader(http.StatusNoContent) // any 2xx counts, not only 200
-	}))
+	})
+	createDeliveries(t, url)
 
 	found, err := deliverNext(t.Context(), testPool, newWebhookClient())
 	if !found || err != nil {
@@ -217,6 +219,7 @@ func TestDeliverNext_SendsEvent(t *testing.T) {
 	if got.ID != 1 || got.Type != "transfer.created" || got.Data.ID != 1 || got.Data.Amount != 500 {
 		t.Errorf("body = %s, want event 1, transfer.created, transfer 1 of 500", body)
 	}
+	checkSignature(t, signature, webhookSecret(url), body)
 	if openConns != 0 {
 		t.Errorf("%d database connections in use while waiting for the merchant, want 0", openConns)
 	}

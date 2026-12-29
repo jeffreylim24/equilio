@@ -91,7 +91,7 @@ type webhookBody struct {
 	Data json.RawMessage `json:"data"`
 }
 
-// sendWebhook POSTs a delivery to the merchant's URL. Any answer other than a 2xx is an error.
+// sendWebhook signs a delivery and POSTs it to the merchant's URL. Any answer other than a 2xx is an error.
 func sendWebhook(ctx context.Context, client *http.Client, delivery db.ClaimNextDeliveryRow) error {
 	body, err := json.Marshal(webhookBody{ID: delivery.EventID, Type: delivery.EventType, Data: delivery.Payload})
 	if err != nil {
@@ -102,6 +102,7 @@ func sendWebhook(ctx context.Context, client *http.Client, delivery db.ClaimNext
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Equilio-Signature", signatureHeader(delivery.Secret, time.Now(), body))
 
 	res, err := client.Do(req)
 	if err != nil {

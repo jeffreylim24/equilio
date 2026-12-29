@@ -38,7 +38,7 @@ WHERE deliveries.id = (
   )
   AND events.id = deliveries.event_id
   AND webhook_endpoints.id = deliveries.webhook_endpoint_id
-RETURNING deliveries.id, deliveries.lease_id, webhook_endpoints.url,
+RETURNING deliveries.id, deliveries.lease_id, webhook_endpoints.url, webhook_endpoints.secret,
   events.id AS event_id, events.type AS event_type, events.payload;
 
 -- Changes nothing (0 rows) if another worker has claimed the delivery since.
