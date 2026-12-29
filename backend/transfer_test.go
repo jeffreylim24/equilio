@@ -74,7 +74,7 @@ func TestDeposit_RollsBackWhenLastEntryFails(t *testing.T) {
 func TestDeposit_CommitFails(t *testing.T) {
 	fundingID := resetDB(t)
 	alice := createAccount(t, "Alice")
-	failCommits(t)
+	failCommits(t, "entries")
 
 	if _, err := deposit(t.Context(), testPool, alice.ID, 500); err == nil {
 		t.Error("deposit returned no error, want the commit failure")

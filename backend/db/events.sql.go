@@ -24,3 +24,36 @@ func (q *Queries) CreateEvent(ctx context.Context, arg CreateEventParams) error 
 	_, err := q.db.Exec(ctx, createEvent, arg.TransferID, arg.Type, arg.Payload)
 	return err
 }
+
+const lockNextUnprocessedEvent = `-- name: LockNextUnprocessedEvent :one
+SELECT id, transfer_id, type, payload, created_at, processed_at FROM events
+WHERE processed_at IS NULL
+ORDER BY id
+LIMIT 1
+FOR UPDATE SKIP LOCKED
+`
+
+func (q *Queries) LockNextUnprocessedEvent(ctx context.Context) (Event, error) {
+	row := q.db.QueryRow(ctx, lockNextUnprocessedEvent)
+	var i Event
+	err := row.Scan(
+		&i.ID,
+		&i.TransferID,
+		&i.Type,
+		&i.Payload,
+		&i.CreatedAt,
+		&i.ProcessedAt,
+	)
+	return i, err
+}
+
+const markEventProcessed = `-- name: MarkEventProcessed :exec
+UPDATE events
+SET processed_at = now()
+WHERE id = $1
+`
+
+func (q *Queries) MarkEventProcessed(ctx context.Context, id int64) error {
+	_, err := q.db.Exec(ctx, markEventProcessed, id)
+	return err
+}

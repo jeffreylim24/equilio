@@ -400,7 +400,7 @@ func TestCreateTransfer_CommitFails(t *testing.T) {
 	alice := createAccount(t, "Alice")
 	bob := createAccount(t, "Bob")
 	seed(t, alice.ID, 100)
-	failCommits(t)
+	failCommits(t, "entries")
 
 	rec := postTransfer("Alice", alice.ID, bob.ID, 30)
 

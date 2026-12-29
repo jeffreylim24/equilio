@@ -120,16 +120,17 @@ func blockCredits(t *testing.T) {
 		"ALTER TABLE entries DROP CONSTRAINT test_block_credits")
 }
 
-// failCommits makes every transaction that writes a ledger entry fail at COMMIT, after all its
-// statements have succeeded. Call it after seeding, because a deposit writes entries too.
-func failCommits(t *testing.T) {
+// failCommits makes every transaction that inserts into table fail at COMMIT, after all its
+// statements have succeeded. With "entries", call it after seeding, because a deposit writes
+// entries too.
+func failCommits(t *testing.T, table string) {
 	t.Helper()
 	injectFault(t,
 		`CREATE FUNCTION test_fail_commit() RETURNS trigger LANGUAGE plpgsql
 		AS $$ BEGIN RAISE EXCEPTION 'commit blocked by test'; END $$`,
 		"DROP FUNCTION test_fail_commit CASCADE") // CASCADE drops the trigger below too
 	// INITIALLY DEFERRED moves the check from the INSERT to the COMMIT.
-	exec(t, `CREATE CONSTRAINT TRIGGER test_fail_commit AFTER INSERT ON entries
+	exec(t, `CREATE CONSTRAINT TRIGGER test_fail_commit AFTER INSERT ON `+table+`
 		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_fail_commit()`)
 }
 
