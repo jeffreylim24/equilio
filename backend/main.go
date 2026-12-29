@@ -1,5 +1,5 @@
 // Command backend runs the Equilio payments API: merchants create accounts and
-// move money between them over HTTP.
+// move money between them over HTTP. The relay runs in the background of the same process.
 //
 // It reads DATABASE_URL (required) and PORT (default 8080) from the environment.
 package main
@@ -42,6 +42,9 @@ func main() {
 	if err := pool.Ping(ctx); err != nil {
 		log.Fatalf("connect to Postgres: %v", err)
 	}
+
+	// Never canceled: the relay is safe to stop at any point, so it ends with the process.
+	go runRelay(context.Background(), pool)
 
 	srv := &Server{queries: db.New(pool), pool: pool}
 

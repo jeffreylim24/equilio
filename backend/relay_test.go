@@ -147,3 +147,90 @@ func TestRelayNextEvent_FailureKeepsEvent(t *testing.T) {
 		})
 	}
 }
+
+// startRelay runs the relay in the background until the test ends, and checks that it stops.
+func startRelay(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		runRelay(ctx, testPool)
+		close(stopped)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-stopped:
+		case <-time.After(relayPause / 2): // less than a pause, so it can't just be sleeping it off
+			t.Error("relay did not stop when its context was canceled")
+		}
+	})
+}
+
+// queryInt runs a query that returns a single number.
+func queryInt(t *testing.T, sql string) (n int) {
+	t.Helper()
+	if err := testPool.QueryRow(t.Context(), sql).Scan(&n); err != nil {
+		t.Fatalf("query %q: %v", sql, err)
+	}
+	return n
+}
+
+// waitFor runs a query until it returns want, and fails the test if that takes over 5 seconds.
+func waitFor(t *testing.T, sql string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := queryInt(t, sql)
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%q = %d after 5 seconds, want %d", sql, got, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+const countUnprocessed = "SELECT count(*) FROM events WHERE processed_at IS NULL"
+
+// TestRunRelay clears a backlog, then handles an event that arrives while the relay is idle. The
+// backlog would take 20 seconds if the relay paused after each event.
+func TestRunRelay(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	for range 20 {
+		seed(t, alice.ID, 100)
+	}
+
+	startRelay(t)
+	waitFor(t, countUnprocessed, 0)
+
+	seed(t, alice.ID, 100)
+	waitFor(t, countUnprocessed, 0)
+}
+
+// TestRunRelay_SurvivesFailure breaks the relay's transaction, then repairs it. The relay must
+// pause between tries while it is broken, and handle the event once it can.
+func TestRunRelay_SurvivesFailure(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	addEndpoint(t, alice, "alice-shop")
+	seed(t, alice.ID, 100)
+
+	// Every try takes a delivery ID, and a rollback doesn't give it back, so this counts tries.
+	const countTries = "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM deliveries_id_seq"
+
+	t.Run("fault", func(broken *testing.T) { // its own subtest, so the fault is repaired when it ends
+		failCommits(broken, "deliveries")
+		startRelay(t) // the outer t: the relay keeps running after the repair
+		waitFor(broken, countTries, 1)
+		time.Sleep(relayPause / 4)
+		if tries := queryInt(broken, countTries); tries != 1 {
+			broken.Errorf("relay tried %d times without pausing, want 1", tries)
+		}
+	})
+
+	waitFor(t, countUnprocessed, 0)
+	checkDeliveries(t, 1, "alice-shop")
+}
