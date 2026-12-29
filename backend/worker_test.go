@@ -423,6 +423,47 @@ func TestDeliverNext_RejectedMessageStepsAside(t *testing.T) {
 	}
 }
 
+// TestDeliverNext_LosesRace claims Bob's second delivery while another worker is claiming his
+// first. Neither can see the other, so Postgres has to refuse one. That isn't a failure: the
+// worker must look again at once, because other merchants may be waiting.
+func TestDeliverNext_LosesRace(t *testing.T) {
+	resetDB(t)
+	bob := createAccount(t, "Bob")
+	addEndpoint(t, bob, "bob-shop")
+	for range 2 {
+		seed(t, bob.ID, 100)
+		relayOne(t, true)
+	}
+	other, err := testPool.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer other.Rollback(context.Background())
+	claim(t, db.New(other), 1)
+
+	type result struct {
+		found bool
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		found, err := deliverNext(t.Context(), testPool, newWebhookClient())
+		done <- result{found, err}
+	}()
+	waitFor(t, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+		AND wait_event_type = 'Lock' AND query LIKE '%UPDATE deliveries%'`, 1)
+	if err := other.Commit(t.Context()); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	if got := <-done; !got.found || got.err != nil {
+		t.Errorf("deliverNext = %t, %v, want true and no error", got.found, got.err)
+	}
+	if n := queryInt(t, "SELECT count(*) FROM deliveries WHERE status = 'processing'"); n != 1 {
+		t.Errorf("%d deliveries are being sent to Bob, want 1", n)
+	}
+}
+
 // TestWebhookClient_GivesUpBeforeLeaseEnds: a Timeout of 0 would mean waiting forever.
 func TestWebhookClient_GivesUpBeforeLeaseEnds(t *testing.T) {
 	if timeout := newWebhookClient().Timeout; timeout <= 0 || timeout >= leaseDuration {

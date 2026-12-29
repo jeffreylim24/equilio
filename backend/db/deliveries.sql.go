@@ -23,9 +23,9 @@ WHERE deliveries.id = (
     WHERE ((candidate.status = 'pending' AND candidate.next_attempt_at <= now())
         OR (candidate.status = 'processing' AND candidate.locked_until < now()))
       AND NOT EXISTS (
-        SELECT 1 FROM deliveries AS active
-        WHERE active.webhook_endpoint_id = candidate.webhook_endpoint_id
-          AND active.status = 'processing' AND active.locked_until >= now()
+        SELECT 1 FROM deliveries AS other
+        WHERE other.webhook_endpoint_id = candidate.webhook_endpoint_id
+          AND other.status = 'processing' AND other.id <> candidate.id
       )
     ORDER BY candidate.id
     LIMIT 1
@@ -54,8 +54,8 @@ type ClaimNextDeliveryRow struct {
 // and not when it fails, so that one ended by a crash counts too.
 //
 // Endpoints that are already being sent to are skipped, so a slow one holds up one worker and not
-// all of them. Two claims at the same instant can still both get through. That is harmless: the
-// limit is only for fairness, and the lock and lease protect each delivery.
+// all of them. Claims at the same instant can't see each other; then the one_send_per_endpoint
+// index lets one through and fails the rest.
 func (q *Queries) ClaimNextDelivery(ctx context.Context, leaseSeconds float64) (ClaimNextDeliveryRow, error) {
 	row := q.db.QueryRow(ctx, claimNextDelivery, leaseSeconds)
 	var i ClaimNextDeliveryRow

@@ -15,5 +15,8 @@ CREATE TABLE deliveries (
   CONSTRAINT one_delivery_per_endpoint   UNIQUE (event_id, webhook_endpoint_id)
 );
 
+-- At most one delivery is being sent to an endpoint, so a slow one holds up one worker and not all.
+CREATE UNIQUE INDEX one_send_per_endpoint ON deliveries (webhook_endpoint_id) WHERE status = 'processing';
+
 -- +goose Down
 DROP TABLE deliveries;
