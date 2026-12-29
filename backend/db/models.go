@@ -16,6 +16,14 @@ type Account struct {
 	MerchantID pgtype.Int8 `json:"merchant_id"`
 }
 
+type Delivery struct {
+	ID                int64              `json:"id"`
+	EventID           int64              `json:"event_id"`
+	WebhookEndpointID int64              `json:"webhook_endpoint_id"`
+	Status            string             `json:"status"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
 type Entry struct {
 	ID         int64              `json:"id"`
 	TransferID int64              `json:"transfer_id"`
