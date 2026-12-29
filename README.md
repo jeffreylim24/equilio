@@ -154,23 +154,33 @@ Known limits for now:
 ## Project layout
 
 ```
-docker-compose.yml     Postgres 17 for local development and tests
-backend/
-  main.go              config, DB pool, server, background loops
-  routes.go            every endpoint
-  auth.go              API key check, account ownership
-  handlers.go          HTTP handlers
-  idempotency.go       claim a key, replay or save its response
-  transfer.go          locking, moving money, saving events, internal deposits
-  relay.go             turns each event into one delivery per URL
-  worker.go            claims, sends and retries deliveries
-  signature.go         webhook signatures
-  loop.go              the loop that the relay and the workers run in
-  reconcile.go         ledger checks
-  *_test.go            integration tests on real Postgres
-  migrations/          goose SQL migrations (schema)
-  queries/             hand-written SQL that sqlc compiles
-  db/                  sqlc-generated code (do not edit; run `sqlc generate`)
+equilio/
+├── docker-compose.yml           Postgres 17 for local development and tests
+├── docker/initdb/               creates the test database on first start
+└── backend/
+    ├── main.go                  config, DB pool; starts the server, relay and workers
+    │
+    │   # API: handles requests
+    ├── routes.go                every endpoint
+    ├── auth.go                  API key check, account ownership
+    ├── handlers.go              HTTP handlers
+    ├── idempotency.go           claim a key, replay or save its response
+    ├── transfer.go              locking, moving money, saving events, internal deposits
+    │
+    │   # Webhooks: run in the background
+    ├── loop.go                  the loop that the relay and the workers run in
+    ├── relay.go                 turns each event into one delivery per URL
+    ├── worker.go                claims, sends and retries deliveries
+    ├── signature.go             signs each webhook
+    │
+    ├── reconcile.go             ledger checks
+    ├── *_test.go                tests on real Postgres, next to the code they cover
+    │
+    │   # Database
+    ├── migrations/              goose SQL migrations (schema)
+    ├── queries/                 hand-written SQL
+    ├── sqlc.yaml                turns queries/ into db/
+    └── db/                      generated Go code (do not edit; run `sqlc generate`)
 ```
 
 ## Roadmap
