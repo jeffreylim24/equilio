@@ -1,5 +1,7 @@
 # Equilio
 
+[![CI](https://github.com/jeffreylim24/equilio/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jeffreylim24/equilio/actions/workflows/ci.yml)
+
 A small Stripe-style **payments ledger and webhook service**, written in Go on PostgreSQL.
 
 Merchants hold accounts, move money between them through an API, and are told about each transfer
@@ -38,7 +40,8 @@ merchants can ignore repeats.
 - [goose](https://github.com/pressly/goose) for migrations
 - Tests run against real Postgres, with Go's race detector on
 - Postgres is also the job queue, so there is no message broker
-- Planned: k6 load tests, a small React + TypeScript dashboard, Fly.io deploy, GitHub Actions CI
+- GitHub Actions runs formatting, `go vet`, `sqlc diff` and the tests on every push
+- Planned: k6 load tests, a small React + TypeScript dashboard, Fly.io deploy
 
 ## Running locally
 
@@ -192,5 +195,6 @@ equilio/
 - [x] Merchant API keys and account ownership
 - [x] Transactional outbox, relay and webhook delivery worker
 - [x] Fake merchant receiver with failure knobs, and crash tests
+- [x] CI on every push
 - [ ] Chaos run with measured results
-- [ ] Dashboard, CI, deploy
+- [ ] Dashboard, deploy
