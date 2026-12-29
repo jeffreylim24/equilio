@@ -1,0 +1,284 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	osexec "os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jeffreylim24/equilio/backend/db"
+)
+
+// serverProcess is the real server, running as its own program so that it can be killed.
+type serverProcess struct {
+	binary  string
+	baseURL string
+	cmd     *osexec.Cmd
+	log     bytes.Buffer
+}
+
+// serverAppName marks the server's connections, so the tests can tell them from their own.
+const serverAppName = "equilio-crash-test"
+
+// isServer picks out those connections in pg_stat_activity, which lists every database.
+const isServer = "application_name = '" + serverAppName + "' AND datname = current_database()"
+
+// buildServer compiles the server. Call start to run it.
+func buildServer(t *testing.T) *serverProcess {
+	t.Helper()
+	s := &serverProcess{binary: filepath.Join(t.TempDir(), "server")}
+	if out, err := osexec.Command("go", "build", "-o", s.binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build server: %v\n%s", err, out)
+	}
+	return s
+}
+
+// start runs the server on the test database and waits until it accepts connections. The server
+// is killed when the test ends, if it is still running.
+func (s *serverProcess) start(t *testing.T) {
+	t.Helper()
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("find a free port: %v", err)
+	}
+	addr := free.Addr().String()
+	free.Close()
+
+	dbURL, err := url.Parse(os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("parse TEST_DATABASE_URL: %v", err)
+	}
+	query := dbURL.Query()
+	query.Set("application_name", serverAppName)
+	dbURL.RawQuery = query.Encode()
+
+	_, port, _ := net.SplitHostPort(addr)
+	s.baseURL = "http://" + addr
+	s.log.Reset()
+	s.cmd = osexec.Command(s.binary)
+	s.cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL.String(), "PORT="+port)
+	s.cmd.Stdout, s.cmd.Stderr = &s.log, &s.log
+	if err := s.cmd.Start(); err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	cmd := s.cmd
+	t.Cleanup(func() {
+		cmd.Process.Kill() // does nothing if the test already killed it
+		cmd.Wait()
+	})
+
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if conn, err := net.Dial("tcp", addr); err == nil {
+			conn.Close()
+			return
+		}
+	}
+	s.cmd.Process.Kill()
+	s.cmd.Wait() // the log is only safe to read once the process has ended
+	t.Fatalf("server did not start:\n%s", s.log.String())
+}
+
+// kill ends the server with SIGKILL, the signal of kill -9: it gets no chance to finish anything.
+func (s *serverProcess) kill(t *testing.T) {
+	t.Helper()
+	if err := s.cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill server: %v", err)
+	}
+	s.cmd.Wait()
+}
+
+// letLeasesRunOut stands in for the 30 seconds after a crash. It first waits until Postgres has
+// ended the dead server's last statements, because one of those could still claim a delivery.
+func letLeasesRunOut(t *testing.T) {
+	t.Helper()
+	waitFor(t, "SELECT count(*) FROM pg_stat_activity WHERE "+isServer, 0)
+	expireLeases(t)
+}
+
+// checkMerchantHasAll waits until the merchant has saved as many payments as there are transfers
+// to its account, and then compares them one by one. It starts from the transfers and not the
+// events, so that a transfer without an event is found too.
+func checkMerchantHasAll(t *testing.T, m *fakeMerchant, accountID int64, wantTransfers int) {
+	t.Helper()
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if n, _ := m.received(); n >= wantTransfers {
+			break
+		}
+	}
+
+	type row struct {
+		db.Transfer
+		EventID pgtype.Int8
+	}
+	rows, err := testPool.Query(t.Context(), `
+		SELECT transfers.id, from_account_id, to_account_id, amount, transfers.created_at, events.id
+		FROM transfers LEFT JOIN events ON events.transfer_id = transfers.id
+		WHERE to_account_id = $1`, accountID)
+	if err != nil {
+		t.Fatalf("read transfers: %v", err)
+	}
+	transfers, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (x row, err error) {
+		err = r.Scan(&x.ID, &x.FromAccountID, &x.ToAccountID, &x.Amount, &x.CreatedAt, &x.EventID)
+		return x, err
+	})
+	if err != nil {
+		t.Fatalf("read transfers: %v", err)
+	}
+	if len(transfers) != wantTransfers {
+		t.Errorf("%d transfers were made, want %d", len(transfers), wantTransfers)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.payments) != len(transfers) {
+		t.Errorf("merchant saved %d payments, want %d", len(m.payments), len(transfers))
+	}
+	for _, want := range transfers {
+		if !want.EventID.Valid {
+			t.Errorf("transfer %d has no event", want.ID)
+			continue
+		}
+		got, ok := m.payments[want.EventID.Int64]
+		if !ok {
+			t.Errorf("merchant never heard about transfer %d", want.ID)
+			continue
+		}
+		if got.ID != want.ID || got.FromAccountID != want.FromAccountID || got.ToAccountID != want.ToAccountID || got.Amount != want.Amount {
+			t.Errorf("merchant saved %+v, want %+v", got, want.Transfer)
+		}
+	}
+}
+
+// TestKillServer kills the real server with kill -9 at the worst moments, starts it again, and
+// checks that Alice heard about every payment exactly once.
+func TestKillServer(t *testing.T) {
+	server := buildServer(t)
+
+	setup := func(t *testing.T) (alice, bob db.Account, m *fakeMerchant) {
+		resetDB(t)
+		alice = createAccount(t, "Alice")
+		bob = createAccount(t, "Bob")
+		m = startFakeMerchant(t)
+		addEndpoint(t, alice, m.url)
+		return alice, bob, m
+	}
+
+	t.Run("while the relay is inside its transaction", func(t *testing.T) {
+		alice, _, m := setup(t)
+		seed(t, alice.ID, 500)
+
+		// A new delivery has to check that its endpoint exists, which waits for this lock. So the
+		// relay stops halfway, after locking the event.
+		blocker, err := testPool.Begin(t.Context())
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer blocker.Rollback(context.Background())
+		if _, err := blocker.Exec(t.Context(), "SELECT 1 FROM webhook_endpoints FOR UPDATE"); err != nil {
+			t.Fatalf("lock endpoint: %v", err)
+		}
+		server.start(t)
+		waitFor(t, `SELECT count(*) FROM pg_stat_activity WHERE `+isServer+`
+			AND wait_event_type = 'Lock' AND query LIKE '%INSERT INTO deliveries%'`, 1)
+
+		server.kill(t)
+		if err := blocker.Rollback(t.Context()); err != nil {
+			t.Fatalf("release endpoint: %v", err)
+		}
+		letLeasesRunOut(t)
+		if n := queryInt(t, countUnprocessed); n != 1 {
+			t.Errorf("%d events unprocessed after the crash, want 1", n)
+		}
+
+		server.start(t)
+		checkMerchantHasAll(t, m, alice.ID, 1)
+	})
+
+	t.Run("while a worker is sending", func(t *testing.T) {
+		alice, _, m := setup(t)
+		seed(t, alice.ID, 500)
+		m.hang.Store(true)
+		server.start(t)
+		for deadline := time.Now().Add(5 * time.Second); m.hanging.Load() == 0; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("no webhook was sent within 5 seconds")
+			}
+		}
+
+		server.kill(t)
+		m.hang.Store(false)
+		letLeasesRunOut(t)
+		checkDeliveryStatus(t, "processing")
+
+		server.start(t)
+		checkMerchantHasAll(t, m, alice.ID, 1)
+	})
+
+	// Bob's app keeps paying while the server is killed five times. Like any careful client, it
+	// repeats a request that got no answer, with the same idempotency key.
+	t.Run("at random moments under load", func(t *testing.T) {
+		const payments, kills = 200, 5
+		alice, bob, m := setup(t)
+		seed(t, bob.ID, payments)
+		server.start(t)
+
+		paid := 0
+		pay := func() {
+			body := transferBody(bob.ID, alice.ID, 1)
+			req, err := http.NewRequest(http.MethodPost, server.baseURL+"/transfers", strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("build request: %v", err)
+			}
+			req.Header.Set("Authorization", "Bearer Bob-key")
+			req.Header.Set("Idempotency-Key", fmt.Sprintf("payment-%d", paid))
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return // the server is dead, so the next call repeats this payment
+			}
+			res.Body.Close()
+			if res.StatusCode != http.StatusCreated {
+				t.Fatalf("payment %d: status %d", paid, res.StatusCode)
+			}
+			paid++
+		}
+
+		for i := range kills {
+			doomed := server.cmd.Process
+			time.AfterFunc(time.Duration(50+rand.IntN(400))*time.Millisecond, func() { doomed.Kill() })
+			dead := make(chan struct{})
+			go func() { server.cmd.Wait(); close(dead) }()
+			for alive := true; alive; {
+				select {
+				case <-dead:
+					alive = false
+				default:
+					if paid < payments*(i+1)/(kills+1) {
+						pay()
+					} else {
+						time.Sleep(time.Millisecond)
+					}
+				}
+			}
+			letLeasesRunOut(t)
+			server.start(t)
+		}
+		for paid < payments {
+			pay()
+		}
+
+		checkMerchantHasAll(t, m, alice.ID, payments)
+		checkBalances(t, map[int64]int64{alice.ID: payments, bob.ID: 0})
+		checkLedgerClean(t)
+	})
+}

@@ -26,6 +26,8 @@ type fakeMerchant struct {
 
 	down     atomic.Bool   // drop every connection without an answer
 	failRate atomic.Uint32 // percentage of requests to answer with a 500
+	hang     atomic.Bool   // never answer, and save nothing
+	hanging  atomic.Int32  // requests waiting for an answer because of hang
 
 	mu       sync.Mutex
 	payments map[int64]db.Transfer // by event ID
@@ -50,6 +52,12 @@ func (m *fakeMerchant) receive(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if m.hang.Load() {
+		m.hanging.Add(1)
+		defer m.hanging.Add(-1)
+		<-r.Context().Done() // until the sender is gone
 		return
 	}
 	switch err := verifyWebhook(webhookSecret(m.url), r.Header.Get("Equilio-Signature"), body, time.Now()); {
