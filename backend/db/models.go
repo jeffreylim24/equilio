@@ -21,6 +21,8 @@ type Delivery struct {
 	EventID           int64              `json:"event_id"`
 	WebhookEndpointID int64              `json:"webhook_endpoint_id"`
 	Status            string             `json:"status"`
+	LockedUntil       pgtype.Timestamptz `json:"locked_until"`
+	LeaseID           pgtype.UUID        `json:"lease_id"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 }
 

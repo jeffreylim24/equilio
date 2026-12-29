@@ -7,7 +7,53 @@ package db
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const claimNextDelivery = `-- name: ClaimNextDelivery :one
+UPDATE deliveries
+SET status = 'processing',
+    locked_until = now() + make_interval(secs => $1::float8),
+    lease_id = gen_random_uuid()
+FROM events, webhook_endpoints
+WHERE deliveries.id = (
+    SELECT id FROM deliveries
+    WHERE status = 'pending' OR (status = 'processing' AND locked_until < now())
+    ORDER BY id
+    LIMIT 1
+    FOR UPDATE SKIP LOCKED
+  )
+  AND events.id = deliveries.event_id
+  AND webhook_endpoints.id = deliveries.webhook_endpoint_id
+RETURNING deliveries.id, deliveries.lease_id, webhook_endpoints.url,
+  events.id AS event_id, events.type AS event_type, events.payload
+`
+
+type ClaimNextDeliveryRow struct {
+	ID        int64       `json:"id"`
+	LeaseID   pgtype.UUID `json:"lease_id"`
+	Url       string      `json:"url"`
+	EventID   int64       `json:"event_id"`
+	EventType string      `json:"event_type"`
+	Payload   []byte      `json:"payload"`
+}
+
+// Claims the oldest delivery that is waiting, or whose worker let its lease run out, and returns
+// everything needed to send it. The lease ID is new for each claim.
+func (q *Queries) ClaimNextDelivery(ctx context.Context, leaseSeconds float64) (ClaimNextDeliveryRow, error) {
+	row := q.db.QueryRow(ctx, claimNextDelivery, leaseSeconds)
+	var i ClaimNextDeliveryRow
+	err := row.Scan(
+		&i.ID,
+		&i.LeaseID,
+		&i.Url,
+		&i.EventID,
+		&i.EventType,
+		&i.Payload,
+	)
+	return i, err
+}
 
 const createDeliveries = `-- name: CreateDeliveries :exec
 INSERT INTO deliveries (event_id, webhook_endpoint_id)
@@ -27,4 +73,24 @@ WHERE webhook_endpoints.merchant_id IN (
 func (q *Queries) CreateDeliveries(ctx context.Context, eventID int64) error {
 	_, err := q.db.Exec(ctx, createDeliveries, eventID)
 	return err
+}
+
+const markDelivered = `-- name: MarkDelivered :execrows
+UPDATE deliveries
+SET status = 'delivered'
+WHERE id = $1 AND lease_id = $2
+`
+
+type MarkDeliveredParams struct {
+	ID      int64       `json:"id"`
+	LeaseID pgtype.UUID `json:"lease_id"`
+}
+
+// Changes nothing (0 rows) if another worker has claimed the delivery since.
+func (q *Queries) MarkDelivered(ctx context.Context, arg MarkDeliveredParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markDelivered, arg.ID, arg.LeaseID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
