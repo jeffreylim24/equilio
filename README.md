@@ -6,8 +6,8 @@ Merchants hold accounts, move money between them through an API, and are told ab
 through signed webhooks. It has few features on purpose. The goal is that every one of them stays
 correct when requests race each other, processes crash, and clients retry, and that tests prove it.
 
-> **Status: work in progress.** The payments side works: accounts, transfers, a double-entry ledger,
-> idempotency keys and API keys. Webhooks are next. See [Roadmap](#roadmap).
+> **Status: work in progress.** Payments and webhooks work and are tested. Load tests, a dashboard and
+> deployment are next. See [Roadmap](#roadmap).
 
 ## What it guarantees
 
@@ -21,13 +21,14 @@ Each guarantee has a test on real Postgres that fails when the protection is rem
 | A failed transfer leaves nothing behind | Balances, transfer and ledger entries are written in one transaction | The last write is forced to fail: everything is rolled back |
 | Money isn't created or lost unnoticed | Double-entry ledger in integer cents, append-only through database triggers, checked by a reconciler | Damage planted in the ledger is reported exactly |
 | Merchants can only spend and see their own money | API keys, stored only as SHA-256 hashes, and an ownership check | Another merchant's account, or the internal funding account: `403` |
+| No webhook is lost when the server crashes | Transactional outbox: the event is saved in the same transaction as the money. Unfinished deliveries are picked up again when their lease runs out | The real server is ended with `kill -9` five times while 200 payments come in: the merchant ends up with exactly those 200 |
+| No webhook is lost when the merchant is down | Up to 23 attempts over about 3 days, with exponential backoff and jitter | The merchant is down for 60 seconds, then fails 30% of requests: every payment arrives |
+| A slow merchant doesn't hold up the others | One send at a time per URL, and no database connection held while waiting for an answer | A merchant that never answers has more deliveries queued than there are workers: the next merchant still gets theirs |
+| Merchants can tell our webhooks from forged ones | HMAC-SHA256 signature over the time and the body, with one secret per URL | Forged, altered and old messages are refused by a merchant that checks them independently |
 
-Planned with webhooks:
-
-| Guarantee | How |
-| --- | --- |
-| No webhook is lost, even after a crash | Transactional outbox, plus a Postgres-backed job queue (`FOR UPDATE SKIP LOCKED`) |
-| Receivers can trust webhooks | HMAC-SHA256 signatures over `timestamp.payload`, with retries, backoff and a dead-letter queue |
+Webhooks are delivered **at least once**, not exactly once: if a merchant's answer is lost, there is no
+way to know whether the message arrived, so it is sent again. Every copy has the same event `id`, so
+merchants can ignore repeats.
 
 ## Stack
 
@@ -36,7 +37,8 @@ Planned with webhooks:
   [sqlc](https://sqlc.dev) generating type-safe Go from hand-written SQL (no ORM)
 - [goose](https://github.com/pressly/goose) for migrations
 - Tests run against real Postgres, with Go's race detector on
-- Planned: Postgres as the job queue (no message broker), k6 load tests, a small React + TypeScript dashboard, Fly.io deploy, GitHub Actions CI
+- Postgres is also the job queue, so there is no message broker
+- Planned: k6 load tests, a small React + TypeScript dashboard, Fly.io deploy, GitHub Actions CI
 
 ## Running locally
 
@@ -72,6 +74,13 @@ go test -count=1 -race ./...
 
 They use a separate database, `equilio_test`, which Docker Compose creates the first time it starts.
 
+One test is skipped by default because it takes several minutes. It keeps a merchant down for 60 real
+seconds and waits out the real retry schedule:
+
+```sh
+SLOW_TESTS=1 go test -count=1 -timeout 60m -v -run TestOutage_RealTime .
+```
+
 ## API
 
 Every request needs an API key: `Authorization: Bearer <key>`. A missing or unknown key gets `401`.
@@ -106,17 +115,57 @@ Account 1 is the internal funding account, which stands for the outside world. M
 transfer from it, through an internal function that no API route reaches. There is no command for that
 yet, so new accounts stay at 0 outside the tests. Merchants can't send money to it either.
 
+## Webhooks
+
+```
+transfer ──> events ──> relay ──> deliveries ──> workers ──> merchant's server
+ (one transaction)     (who to tell)             (send, retry)
+```
+
+Every transfer and deposit is announced to the merchants on both sides, once for each URL they have:
+
+```http
+POST /webhooks
+Content-Type: application/json
+Equilio-Signature: t=1798502400,v1=5f8a...
+
+{"id": 981, "type": "transfer.created", "data": {"id": 42, "from_account_id": 2, "to_account_id": 3, "amount": 500, "created_at": "..."}}
+```
+
+To receive them safely, a merchant should:
+
+1. Compute the HMAC-SHA256 of `<t>.<raw body>` with the URL's secret, and compare its hex form with `v1`.
+   If they differ, refuse the message.
+2. Refuse messages whose `t` is more than 5 minutes old, so that a captured one can't be replayed.
+3. Save the event unless its `id` has been seen before.
+4. Answer with any `2xx`, also for a repeat. Any other answer, a redirect, or no answer within 10 seconds
+   counts as a failure and is retried.
+
+Events can arrive out of order. After the last attempt a delivery is marked `failed` and kept.
+
+Known limits for now:
+
+- There is no API for registering a URL. Rows are added to `webhook_endpoints` by hand.
+- URLs that point into a private network are not blocked yet. That has to come before merchants can
+  register their own.
+- Signing secrets are stored in plain text, because signing needs the secret itself. Someone who can read
+  the database could forge webhooks, but not move money.
+
 ## Project layout
 
 ```
 docker-compose.yml     Postgres 17 for local development and tests
 backend/
-  main.go              config, DB pool, server
+  main.go              config, DB pool, server, background loops
   routes.go            every endpoint
   auth.go              API key check, account ownership
   handlers.go          HTTP handlers
   idempotency.go       claim a key, replay or save its response
-  transfer.go          locking, moving money, internal deposits
+  transfer.go          locking, moving money, saving events, internal deposits
+  relay.go             turns each event into one delivery per URL
+  worker.go            claims, sends and retries deliveries
+  signature.go         webhook signatures
+  loop.go              the loop that the relay and the workers run in
   reconcile.go         ledger checks
   *_test.go            integration tests on real Postgres
   migrations/          goose SQL migrations (schema)
@@ -130,7 +179,7 @@ backend/
 - [x] Double-entry, append-only ledger and a reconciler that checks it
 - [x] Idempotency keys
 - [x] Merchant API keys and account ownership
-- [ ] Transactional outbox, relay and webhook delivery worker
-- [ ] Fake merchant receiver with failure knobs, and crash tests
+- [x] Transactional outbox, relay and webhook delivery worker
+- [x] Fake merchant receiver with failure knobs, and crash tests
 - [ ] Chaos run with measured results
 - [ ] Dashboard, CI, deploy
