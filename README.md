@@ -41,7 +41,7 @@ merchants can ignore repeats.
 - Tests run against real Postgres, with Go's race detector on
 - Postgres is also the job queue, so there is no message broker
 - GitHub Actions runs formatting, `go vet`, `sqlc diff` and the tests on every push
-- Planned: k6 load tests, a small React + TypeScript dashboard, Fly.io deploy
+- Planned: a chaos run under load, written in Go, a small React + TypeScript dashboard, Fly.io deploy
 
 ## Running locally
 
