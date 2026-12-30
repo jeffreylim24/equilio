@@ -30,16 +30,22 @@ func payAliceDuringOutage(t *testing.T, payments int, pauseAfterEach time.Durati
 	return alice, m
 }
 
-// waitUntilDelivered calls whileWaiting repeatedly until every delivery is marked as delivered.
-func waitUntilDelivered(t *testing.T, limit time.Duration, whileWaiting func()) {
+// countUnfinished counts the events and deliveries that something still has to happen to. It is one
+// query, because an event that the relay handles between two queries could be missed by both.
+const countUnfinished = `SELECT
+	(SELECT count(*) FROM events WHERE processed_at IS NULL) +
+	(SELECT count(*) FROM deliveries WHERE status IN ('pending', 'processing'))`
+
+// waitUntilSettled calls whileWaiting repeatedly until every delivery is delivered or given up on.
+func waitUntilSettled(t *testing.T, limit time.Duration, whileWaiting func()) {
 	t.Helper()
 	for deadline := time.Now().Add(limit); ; time.Sleep(50 * time.Millisecond) {
-		undelivered := queryInt(t, "SELECT count(*) FROM deliveries WHERE status <> 'delivered'") + queryInt(t, countUnprocessed)
-		if undelivered == 0 {
+		unfinished := queryInt(t, countUnfinished)
+		if unfinished == 0 {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%d events or deliveries unfinished after %v", undelivered, limit)
+			t.Fatalf("%d events or deliveries unfinished after %v", unfinished, limit)
 		}
 		whileWaiting()
 	}
@@ -65,7 +71,7 @@ func TestOutage(t *testing.T) {
 
 	m.failRate.Store(30)
 	m.down.Store(false)
-	waitUntilDelivered(t, 20*time.Second, func() {
+	waitUntilSettled(t, 20*time.Second, func() {
 		exec(t, "UPDATE deliveries SET next_attempt_at = now() WHERE status = 'pending'")
 	})
 
@@ -96,7 +102,7 @@ func TestOutage_RealTime(t *testing.T) {
 	m.down.Store(false)
 	t.Logf("%v: merchant is back, failing 30%% of requests", time.Since(start).Round(time.Second))
 	saved := 0
-	waitUntilDelivered(t, 55*time.Minute, func() {
+	waitUntilSettled(t, 55*time.Minute, func() {
 		if n, _ := m.received(); n != saved {
 			saved = n
 			t.Logf("%v: merchant has %d of %d payments", time.Since(start).Round(time.Second), saved, payments)

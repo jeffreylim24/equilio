@@ -32,6 +32,7 @@ type fakeMerchant struct {
 	mu       sync.Mutex
 	payments map[int64]db.Transfer // by event ID
 	repeats  int                   // events received again after being saved
+	slowest  time.Duration         // longest time from a payment being made to being saved here
 }
 
 // startFakeMerchant starts a merchant that behaves well until told otherwise.
@@ -98,6 +99,7 @@ func (m *fakeMerchant) save(eventID int64, payment db.Transfer) {
 		return
 	}
 	m.payments[eventID] = payment
+	m.slowest = max(m.slowest, time.Since(payment.CreatedAt.Time))
 }
 
 // received returns how many different payments and how many repeats have arrived.

@@ -11,7 +11,6 @@ import (
 	"os"
 	osexec "os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -107,7 +106,7 @@ func letLeasesRunOut(t *testing.T) {
 }
 
 // checkMerchantHasAll waits until the merchant has saved as many payments as there are transfers
-// to its account, and then compares them one by one. It starts from the transfers and not the
+// to or from its account, and then compares them one by one. It starts from the transfers and not the
 // events, so that a transfer without an event is found too.
 func checkMerchantHasAll(t *testing.T, m *fakeMerchant, accountID int64, wantTransfers int) {
 	t.Helper()
@@ -124,7 +123,7 @@ func checkMerchantHasAll(t *testing.T, m *fakeMerchant, accountID int64, wantTra
 	rows, err := testPool.Query(t.Context(), `
 		SELECT transfers.id, from_account_id, to_account_id, amount, transfers.created_at, events.id
 		FROM transfers LEFT JOIN events ON events.transfer_id = transfers.id
-		WHERE to_account_id = $1`, accountID)
+		WHERE $1 IN (from_account_id, to_account_id)`, accountID)
 	if err != nil {
 		t.Fatalf("read transfers: %v", err)
 	}
@@ -235,13 +234,10 @@ func TestKillServer(t *testing.T) {
 
 		paid := 0
 		pay := func() {
-			body := transferBody(bob.ID, alice.ID, 1)
-			req, err := http.NewRequest(http.MethodPost, server.baseURL+"/transfers", strings.NewReader(body))
+			req, err := newTransferRequest(t.Context(), server.baseURL, "Bob", fmt.Sprintf("payment-%d", paid), transferBody(bob.ID, alice.ID, 1))
 			if err != nil {
 				t.Fatalf("build request: %v", err)
 			}
-			req.Header.Set("Authorization", "Bearer Bob-key")
-			req.Header.Set("Idempotency-Key", fmt.Sprintf("payment-%d", paid))
 			res, err := http.DefaultClient.Do(req)
 			if err != nil {
 				return // the server is dead, so the next call repeats this payment
