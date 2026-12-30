@@ -9,5 +9,9 @@ CREATE TABLE events (
   CONSTRAINT one_event_per_type UNIQUE (transfer_id, type)
 );
 
+-- Lists only the events the relay still has to handle. Without it, finding the next one means
+-- reading past every event ever processed.
+CREATE INDEX events_unprocessed ON events (id) WHERE processed_at IS NULL;
+
 -- +goose Down
 DROP TABLE events;
