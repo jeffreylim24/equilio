@@ -235,3 +235,4 @@ equilio/
 - [x] CI on every push
 - [x] Chaos run with measured results
 - [ ] Dashboard, deploy
+- [ ] Dedicated load test, and optimisations based on what it measures
