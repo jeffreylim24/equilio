@@ -195,6 +195,18 @@ func postTransferWithKey(caller, key string, from, to, amount int64) *httptest.R
 	})
 }
 
+// newTransferRequest builds POST /transfers for a server on the network. caller is the merchant's
+// name, as given to createAccount.
+func newTransferRequest(ctx context.Context, baseURL, caller, key, body string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/transfers", strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+caller+"-key")
+	req.Header.Set("Idempotency-Key", key)
+	return req, nil
+}
+
 // checkStatus compares the response's status code with want.
 func checkStatus(t *testing.T, rec *httptest.ResponseRecorder, want int) {
 	t.Helper()
