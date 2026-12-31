@@ -42,7 +42,7 @@ func (q *Queries) ListBalanceMismatches(ctx context.Context) ([]ListBalanceMisma
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ListBalanceMismatchesRow
+	items := []ListBalanceMismatchesRow{}
 	for rows.Next() {
 		var i ListBalanceMismatchesRow
 		if err := rows.Scan(&i.AccountID, &i.Balance, &i.EntriesTotal); err != nil {
@@ -70,7 +70,7 @@ func (q *Queries) ListTransfersWithoutEntries(ctx context.Context) ([]int64, err
 		return nil, err
 	}
 	defer rows.Close()
-	var items []int64
+	items := []int64{}
 	for rows.Next() {
 		var transfer_id int64
 		if err := rows.Scan(&transfer_id); err != nil {
@@ -103,7 +103,7 @@ func (q *Queries) ListUnbalancedTransfers(ctx context.Context) ([]ListUnbalanced
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ListUnbalancedTransfersRow
+	items := []ListUnbalancedTransfersRow{}
 	for rows.Next() {
 		var i ListUnbalancedTransfersRow
 		if err := rows.Scan(&i.TransferID, &i.Total); err != nil {

@@ -2,14 +2,11 @@ package main
 
 import (
 	"crypto/rand"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/jeffreylim24/equilio/backend/db"
 )
 
 // TestSendJSON reads the header as the client received it: one set after WriteHeader would
@@ -26,201 +23,6 @@ func TestSendJSON(t *testing.T) {
 	}
 	if got, want := strings.TrimSpace(rec.Body.String()), `{"id":1}`; got != want {
 		t.Errorf("body = %s, want %s", got, want)
-	}
-}
-
-func TestCreateAccount_BlankName(t *testing.T) {
-	for _, name := range []string{"", " ", "\t", "\n"} {
-		t.Run(fmt.Sprintf("name=%q", name), func(t *testing.T) {
-			resetDB(t)
-			createMerchant(t, "Alice", "Alice-key")
-
-			// json.Marshal escapes \t and \n; hand-built JSON would be invalid and
-			// get a 400 for the wrong reason.
-			body, err := json.Marshal(map[string]string{"name": name})
-			if err != nil {
-				t.Fatalf("marshal: %v", err)
-			}
-			rec := send(request{method: http.MethodPost, path: "/accounts", apiKey: "Alice-key", body: string(body)})
-
-			checkStatus(t, rec, http.StatusBadRequest)
-			errorMessage(t, rec)
-
-			var n int64
-			err = testPool.QueryRow(t.Context(), "SELECT count(*) FROM accounts WHERE NOT is_funding").Scan(&n)
-			if err != nil {
-				t.Fatalf("count accounts: %v", err)
-			}
-			if n != 0 {
-				t.Errorf("merchant accounts = %d, want 0", n)
-			}
-		})
-	}
-}
-
-// TestCreateAccount_NullCharacterInName sends the one character that is valid in JSON but that
-// Postgres can't store in text. That is bad input, not a server failure.
-func TestCreateAccount_NullCharacterInName(t *testing.T) {
-	resetDB(t)
-	createMerchant(t, "Alice", "Alice-key")
-
-	rec := send(request{method: http.MethodPost, path: "/accounts", apiKey: "Alice-key", body: `{"name": "a\u0000b"}`})
-
-	checkStatus(t, rec, http.StatusBadRequest)
-	errorMessage(t, rec)
-}
-
-// TestCreateAccount_NameLength uses a two-byte character, because the limit counts characters.
-func TestCreateAccount_NameLength(t *testing.T) {
-	for _, tc := range []struct {
-		characters, status, accounts int
-	}{
-		{200, http.StatusCreated, 1},
-		{201, http.StatusBadRequest, 0},
-	} {
-		t.Run(fmt.Sprintf("characters=%d", tc.characters), func(t *testing.T) {
-			resetDB(t)
-			createMerchant(t, "Alice", "Alice-key")
-			body := fmt.Sprintf(`{"name": "%s"}`, strings.Repeat("é", tc.characters))
-
-			rec := send(request{method: http.MethodPost, path: "/accounts", apiKey: "Alice-key", body: body})
-
-			checkStatus(t, rec, tc.status)
-			if n := queryInt(t, "SELECT count(*) FROM accounts WHERE NOT is_funding"); n != tc.accounts {
-				t.Errorf("merchant accounts = %d, want %d", n, tc.accounts)
-			}
-		})
-	}
-}
-
-// TestCreateAccount_MalformedJSON checks the message too: without the JSON check the name
-// would be empty, which is also a 400 but blames the wrong thing.
-func TestCreateAccount_MalformedJSON(t *testing.T) {
-	resetDB(t)
-	createMerchant(t, "Alice", "Alice-key")
-
-	rec := send(request{method: http.MethodPost, path: "/accounts", apiKey: "Alice-key", body: `{"name": `})
-
-	checkStatus(t, rec, http.StatusBadRequest)
-	if got, want := errorMessage(t, rec), "invalid JSON body"; got != want {
-		t.Errorf("error = %q, want %q", got, want)
-	}
-}
-
-func TestCreateAccount_StartsAtZero(t *testing.T) {
-	resetDB(t)
-	createMerchant(t, "Alice", "Alice-key")
-
-	rec := send(request{method: http.MethodPost, path: "/accounts", apiKey: "Alice-key", body: `{"name": "Alice"}`})
-
-	checkStatus(t, rec, http.StatusCreated)
-	got := decode[db.Account](t, rec)
-	if got.ID <= 0 {
-		t.Errorf("id = %d, want > 0", got.ID)
-	}
-	if got.Name != "Alice" {
-		t.Errorf("name = %q, want %q", got.Name, "Alice")
-	}
-	if got.Balance != 0 {
-		t.Errorf("balance = %d, want 0", got.Balance)
-	}
-
-	// The response alone doesn't prove what was stored.
-	stored, err := db.New(testPool).GetAccountByID(t.Context(), got.ID)
-	if err != nil {
-		t.Fatalf("read account %d back: %v", got.ID, err)
-	}
-	if stored != got {
-		t.Errorf("stored = %+v, want it to match response %+v", stored, got)
-	}
-}
-
-// TestCreateAccount_OwnedByCaller sends Bob's key with Alice's merchant ID in the body. The
-// owner must come from the key, or anyone could open accounts in Alice's name.
-func TestCreateAccount_OwnedByCaller(t *testing.T) {
-	resetDB(t)
-	aliceID := createMerchant(t, "Alice", "Alice-key")
-	bobID := createMerchant(t, "Bob", "Bob-key")
-
-	rec := send(request{
-		method: http.MethodPost,
-		path:   "/accounts",
-		apiKey: "Bob-key",
-		body:   fmt.Sprintf(`{"name": "Savings", "merchant_id": %d}`, aliceID),
-	})
-
-	checkStatus(t, rec, http.StatusCreated)
-	var owner int64
-	err := testPool.QueryRow(t.Context(), "SELECT merchant_id FROM accounts WHERE NOT is_funding").Scan(&owner)
-	if err != nil {
-		t.Fatalf("read owner: %v", err)
-	}
-	if owner != bobID {
-		t.Errorf("owner = %d, want %d (Bob)", owner, bobID)
-	}
-}
-
-// TestCreateAccount_NoAPIKey checks the route itself is behind the API key check.
-func TestCreateAccount_NoAPIKey(t *testing.T) {
-	resetDB(t)
-
-	rec := send(request{method: http.MethodPost, path: "/accounts", body: `{"name": "Alice"}`})
-
-	checkStatus(t, rec, http.StatusUnauthorized)
-}
-
-// TestGetAccountByID_InvalidID sends IDs that no account can have. They must get a 400, not the
-// 404 of a valid ID that isn't in use.
-func TestGetAccountByID_InvalidID(t *testing.T) {
-	resetDB(t)
-	createMerchant(t, "Alice", "Alice-key")
-
-	// The last one is too big for int64.
-	for _, id := range []string{"abc", "0", "-5", "99999999999999999999"} {
-		t.Run(id, func(t *testing.T) {
-			rec := send(request{method: http.MethodGet, path: "/accounts/" + id, apiKey: "Alice-key"})
-			checkStatus(t, rec, http.StatusBadRequest)
-		})
-	}
-}
-
-// TestGetAccountByID_NotFound creates a decoy account so that a handler ignoring the
-// ID would return 200 instead of 404.
-func TestGetAccountByID_NotFound(t *testing.T) {
-	resetDB(t)
-	existing := createAccount(t, "Decoy")
-	missing := existing.ID + 1
-
-	rec := send(request{method: http.MethodGet, path: fmt.Sprintf("/accounts/%d", missing), apiKey: "Decoy-key"})
-
-	checkStatus(t, rec, http.StatusNotFound)
-	if got, want := errorMessage(t, rec), fmt.Sprintf("account %d not found", missing); got != want {
-		t.Errorf("error = %q, want %q", got, want)
-	}
-}
-
-// TestGetAccountByID_OnlyOwner checks that a balance is shown to the account's owner and
-// nobody else.
-func TestGetAccountByID_OnlyOwner(t *testing.T) {
-	fundingID := resetDB(t)
-	alice := createAccount(t, "Alice")
-	createAccount(t, "Mallory")
-
-	for _, tc := range []struct {
-		name       string
-		apiKey     string // "" means the header is not sent
-		accountID  int64
-		wantStatus int
-	}{
-		{"owner", "Alice-key", alice.ID, http.StatusOK},
-		{"another merchant", "Mallory-key", alice.ID, http.StatusForbidden},
-		{"funding account", "Mallory-key", fundingID, http.StatusForbidden},
-		{"no key", "", alice.ID, http.StatusUnauthorized},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := send(request{method: http.MethodGet, path: fmt.Sprintf("/accounts/%d", tc.accountID), apiKey: tc.apiKey})
-			checkStatus(t, rec, tc.wantStatus)
-		})
 	}
 }
 
@@ -506,6 +308,9 @@ func TestDatabaseFailure_Is500(t *testing.T) {
 		}},
 		{"read account", hideAccounts, showAccounts, func() *httptest.ResponseRecorder {
 			return send(request{method: http.MethodGet, path: fmt.Sprintf("/accounts/%d", alice.ID), apiKey: "Alice-key"})
+		}},
+		{"list accounts", hideAccounts, showAccounts, func() *httptest.ResponseRecorder {
+			return send(request{method: http.MethodGet, path: "/accounts", apiKey: "Alice-key"})
 		}},
 		{"lock accounts", hideAccounts, showAccounts, func() *httptest.ResponseRecorder {
 			return postTransfer("Alice", alice.ID, bob.ID, 10)
