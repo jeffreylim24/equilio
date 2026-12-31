@@ -70,6 +70,29 @@ func TestCreateAccount_NullCharacterInName(t *testing.T) {
 	errorMessage(t, rec)
 }
 
+// TestCreateAccount_NameLength uses a two-byte character, because the limit counts characters.
+func TestCreateAccount_NameLength(t *testing.T) {
+	for _, tc := range []struct {
+		characters, status, accounts int
+	}{
+		{200, http.StatusCreated, 1},
+		{201, http.StatusBadRequest, 0},
+	} {
+		t.Run(fmt.Sprintf("characters=%d", tc.characters), func(t *testing.T) {
+			resetDB(t)
+			createMerchant(t, "Alice", "Alice-key")
+			body := fmt.Sprintf(`{"name": "%s"}`, strings.Repeat("é", tc.characters))
+
+			rec := send(request{method: http.MethodPost, path: "/accounts", apiKey: "Alice-key", body: body})
+
+			checkStatus(t, rec, tc.status)
+			if n := queryInt(t, "SELECT count(*) FROM accounts WHERE NOT is_funding"); n != tc.accounts {
+				t.Errorf("merchant accounts = %d, want %d", n, tc.accounts)
+			}
+		})
+	}
+}
+
 // TestCreateAccount_MalformedJSON checks the message too: without the JSON check the name
 // would be empty, which is also a 400 but blames the wrong thing.
 func TestCreateAccount_MalformedJSON(t *testing.T) {

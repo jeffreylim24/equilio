@@ -25,8 +25,7 @@ func (s *Server) requireMerchant(next merchantHandler) http.HandlerFunc {
 			return
 		}
 
-		hash := sha256.Sum256([]byte(key))
-		merchantID, err := s.queries.GetMerchantIDByHash(r.Context(), hash[:])
+		merchantID, err := s.queries.GetMerchantIDByHash(r.Context(), hashAPIKey(key))
 		if errors.Is(err, pgx.ErrNoRows) {
 			sendError(w, http.StatusUnauthorized, unauthorized)
 			return
@@ -39,6 +38,12 @@ func (s *Server) requireMerchant(next merchantHandler) http.HandlerFunc {
 
 		next(w, r, merchantID)
 	}
+}
+
+// hashAPIKey returns the form a key is stored and looked up in. The key itself is never stored.
+func hashAPIKey(key string) []byte {
+	hash := sha256.Sum256([]byte(key))
+	return hash[:]
 }
 
 // isOwnedBy reports whether the merchant owns the account. The funding account has no owner:
