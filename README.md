@@ -23,6 +23,7 @@ Each guarantee has a test on real Postgres that fails when the protection is rem
 | A failed transfer leaves nothing behind | Balances, transfer and ledger entries are written in one transaction | The last write is forced to fail: everything is rolled back |
 | Money isn't created or lost unnoticed | Double-entry ledger in integer cents, append-only through database triggers, checked by a reconciler | Damage planted in the ledger is reported exactly |
 | Merchants can only spend and see their own money | API keys, stored only as SHA-256 hashes, and an ownership check | Another merchant's account, or the internal funding account: `403` |
+| A merchant can't have more than 100 accounts, however fast they ask | The merchant's row is locked while the accounts are counted and the new one is inserted | 50 requests at once with room for one more: one succeeds, 49 get `409` |
 | No webhook is lost when the server crashes | Transactional outbox: the event is saved in the same transaction as the money. Unfinished deliveries are picked up again when their lease runs out | The real server is ended with `kill -9` five times while 200 payments come in: the merchant ends up with exactly those 200 |
 | No webhook is lost when the merchant is down | Up to 23 attempts over about 3 days, with exponential backoff and jitter | The merchant is down for 60 seconds, then fails 30% of requests: every payment arrives |
 | A slow merchant doesn't hold up the others | One send at a time per URL, and no database connection held while waiting for an answer | A merchant that never answers has more deliveries queued than there are workers: the next merchant still gets theirs |
@@ -123,32 +124,38 @@ SLOW_TESTS=1 go test -count=1 -timeout 60m -v -run TestOutage_RealTime .
 
 ## API
 
-Every request needs an API key: `Authorization: Bearer <key>`. A missing or unknown key gets `401`.
+Every request except sign-up needs an API key: `Authorization: Bearer <key>`. A missing or unknown key gets `401`.
 
 | Method | Path | Body | Success | Errors |
 | --- | --- | --- | --- | --- |
-| `POST` | `/accounts` | `{"name": "..."}` | `201` with the account, owned by the caller | `400` invalid name |
+| `POST` | `/merchants` | `{"name": "..."}` | `201` with the merchant and its `api_key` | `400` invalid name |
+| `POST` | `/accounts` | `{"name": "..."}` | `201` with the account, owned by the caller | `400` invalid name, `409` you already have 100 accounts |
+| `GET` | `/accounts` | | `200` with `{"data": [...]}`: all your accounts, lowest ID first | |
 | `GET` | `/accounts/{id}` | | `200` with the account | `400` bad ID, `403` not yours, `404` not found |
 | `POST` | `/transfers` | `{"from_account_id": 2, "to_account_id": 3, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your `from` account or sending to the funding account, `404` account not found, `409` insufficient balance, `422` key reused with a different body |
 
 `POST /transfers` also needs an `Idempotency-Key` header of up to 255 bytes. Sending the same key and body again returns the
 original response without moving money again. You can send *to* any merchant's account, but only *from* your own.
 
-Amounts are integer cents (SGD).
+Names can be up to 200 characters. Amounts are integer cents (SGD).
 
 ### Try it
 
-There is no sign-up yet, so add a merchant by hand. Only the hash of its key is stored:
+Sign up to get an API key. The key is shown only this once, because only its hash is stored. If you
+lose it, sign up again.
 
 ```sh
-docker compose exec db psql -U equilio -c \
-  "INSERT INTO merchants (name, api_key_hash) VALUES ('Alice', sha256('alice-dev-key'));"
+curl -s -X POST localhost:8080/merchants -d '{"name": "Alice"}'
+# {"id":1,"name":"Alice","created_at":"...","api_key":"eq_test_..."}
+
+KEY=eq_test_...  # the api_key from the answer
 
 curl -s -X POST localhost:8080/accounts \
-  -H "Authorization: Bearer alice-dev-key" -d '{"name": "Savings"}'
+  -H "Authorization: Bearer $KEY" -d '{"name": "Savings"}'
 # {"id":2,"name":"Savings","balance":0,"is_funding":false,"merchant_id":1}
 
-curl -s localhost:8080/accounts/2 -H "Authorization: Bearer alice-dev-key"
+curl -s localhost:8080/accounts -H "Authorization: Bearer $KEY"
+# {"data":[{"id":2,"name":"Savings","balance":0,"is_funding":false,"merchant_id":1}]}
 ```
 
 Account 1 is the internal funding account, which stands for the outside world. Money enters only as a
@@ -204,7 +211,9 @@ equilio/
     │   # API: handles requests
     ├── routes.go                every endpoint
     ├── auth.go                  API key check, account ownership
-    ├── handlers.go              HTTP handlers
+    ├── handlers.go              shared request and response helpers, the transfer endpoint
+    ├── merchants.go             sign-up
+    ├── accounts.go              create (up to the limit), list and read accounts
     ├── idempotency.go           claim a key, replay or save its response
     ├── transfer.go              locking, moving money, saving events, internal deposits
     │

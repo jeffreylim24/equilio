@@ -27,3 +27,12 @@ RETURNING *;
 -- name: GetFundingAccountID :one
 SELECT id FROM accounts
 WHERE is_funding;
+
+-- name: ListAccountsByMerchant :many
+SELECT * FROM accounts
+WHERE merchant_id = @merchant_id::bigint
+ORDER BY id;
+
+-- name: CountAccounts :one
+SELECT count(*) FROM accounts
+WHERE merchant_id = @merchant_id::bigint;

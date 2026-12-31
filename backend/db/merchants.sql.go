@@ -46,3 +46,18 @@ func (q *Queries) GetMerchantIDByHash(ctx context.Context, apiKeyHash []byte) (i
 	err := row.Scan(&id)
 	return id, err
 }
+
+const lockMerchant = `-- name: LockMerchant :one
+SELECT id FROM merchants
+WHERE id = $1
+FOR NO KEY UPDATE
+`
+
+// Makes a merchant's account creations queue up. NO KEY UPDATE rather than UPDATE: a transfer's
+// foreign key checks take FOR KEY SHARE on the same row, which this lock lets through.
+func (q *Queries) LockMerchant(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, lockMerchant, id)
+	var id_2 int64
+	err := row.Scan(&id_2)
+	return id_2, err
+}

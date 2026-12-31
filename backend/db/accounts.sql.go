@@ -34,6 +34,18 @@ func (q *Queries) AddAccountBalance(ctx context.Context, arg AddAccountBalancePa
 	return i, err
 }
 
+const countAccounts = `-- name: CountAccounts :one
+SELECT count(*) FROM accounts
+WHERE merchant_id = $1::bigint
+`
+
+func (q *Queries) CountAccounts(ctx context.Context, merchantID int64) (int64, error) {
+	row := q.db.QueryRow(ctx, countAccounts, merchantID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createAccount = `-- name: CreateAccount :one
 INSERT INTO accounts (name, merchant_id)
 VALUES ($1, $2::bigint)
@@ -130,4 +142,36 @@ func (q *Queries) GetFundingAccountID(ctx context.Context) (int64, error) {
 	var id int64
 	err := row.Scan(&id)
 	return id, err
+}
+
+const listAccountsByMerchant = `-- name: ListAccountsByMerchant :many
+SELECT id, name, balance, is_funding, merchant_id FROM accounts
+WHERE merchant_id = $1::bigint
+ORDER BY id
+`
+
+func (q *Queries) ListAccountsByMerchant(ctx context.Context, merchantID int64) ([]Account, error) {
+	rows, err := q.db.Query(ctx, listAccountsByMerchant, merchantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Account{}
+	for rows.Next() {
+		var i Account
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Balance,
+			&i.IsFunding,
+			&i.MerchantID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

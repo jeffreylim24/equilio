@@ -15,6 +15,9 @@ CREATE UNIQUE INDEX one_funding_account
 ON accounts (is_funding)
 WHERE is_funding;
 
+-- Serves a merchant's account count and their list, which is ordered by id.
+CREATE INDEX accounts_by_merchant ON accounts (merchant_id, id);
+
 -- The one account money enters through; deposits fail without it.
 INSERT INTO accounts (name, is_funding) VALUES ('Funding', true);
 

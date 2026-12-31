@@ -6,11 +6,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jeffreylim24/equilio/backend/db"
 )
@@ -74,6 +72,12 @@ func sendFailure(w http.ResponseWriter, label string, err error) {
 	}
 }
 
+// list is the JSON body of the endpoints that return several things.
+type list[T any] struct {
+	Data    []T   `json:"data"`
+	HasMore *bool `json:"has_more,omitempty"` // left out by the lists that aren't paged
+}
+
 // decodeBody reads the JSON body into v.
 func decodeBody(r *http.Request, v any) error {
 	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
@@ -99,71 +103,6 @@ func checkName(name string) error {
 		return badRequest("name must not contain a null character")
 	}
 	return nil
-}
-
-// handleCreateAccount handles POST /accounts. The body is {"name": "..."};
-// it returns 201 with the new account, owned by the calling merchant. Balance
-// always starts at 0: the API never creates money.
-//
-// Errors:
-//   - 400: malformed JSON, or a name that is blank, over 200 characters or contains a null character
-//   - 401: missing or invalid API key
-func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, merchantID int64) {
-	var req struct {
-		Name string `json:"name"`
-	}
-
-	if err := decodeBody(r, &req); err != nil {
-		sendFailure(w, "create account", err)
-		return
-	}
-	if err := checkName(req.Name); err != nil {
-		sendFailure(w, "create account", err)
-		return
-	}
-
-	account, err := s.queries.CreateAccount(r.Context(), db.CreateAccountParams{
-		Name:       req.Name,
-		MerchantID: merchantID,
-	})
-	if err != nil {
-		sendInternalError(w, "create account", err)
-		return
-	}
-
-	sendJSON(w, http.StatusCreated, account)
-}
-
-// handleGetAccountByID handles GET /accounts/{id}. It returns 200 with the
-// account to the merchant that owns it.
-//
-// Errors:
-//   - 400: id is not a positive integer
-//   - 401: missing or invalid API key
-//   - 403: account belongs to another merchant
-//   - 404: unknown account
-func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request, merchantID int64) {
-	accountID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || accountID <= 0 {
-		sendError(w, http.StatusBadRequest, "invalid ID")
-		return
-	}
-
-	account, err := s.queries.GetAccountByID(r.Context(), accountID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		sendError(w, http.StatusNotFound, fmt.Sprintf("account %d not found", accountID))
-		return
-	}
-	if err != nil {
-		sendInternalError(w, "get account by ID", err)
-		return
-	}
-	if !isOwnedBy(account, merchantID) {
-		sendError(w, http.StatusForbidden, "account belongs to another merchant")
-		return
-	}
-
-	sendJSON(w, http.StatusOK, account)
 }
 
 // maxIdempotencyKeyBytes leaves plenty of room for a UUID or an order number, and keeps the key
