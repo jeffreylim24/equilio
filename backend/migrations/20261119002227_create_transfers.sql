@@ -4,9 +4,11 @@ CREATE TABLE transfers (
   from_account_id  BIGINT  NOT NULL REFERENCES accounts(id),
   to_account_id     BIGINT  NOT NULL REFERENCES accounts(id),
   amount            BIGINT  NOT NULL, 
+  type              TEXT    NOT NULL,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
   CONSTRAINT amount_positive      CHECK (amount > 0),
-  CONSTRAINT accounts_different   CHECK (from_account_id <> to_account_id)
+  CONSTRAINT accounts_different   CHECK (from_account_id <> to_account_id),
+  CONSTRAINT type_known           CHECK (type IN ('transfer', 'deposit', 'withdrawal'))
 );
 
 -- +goose StatementBegin

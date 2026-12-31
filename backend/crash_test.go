@@ -121,14 +121,14 @@ func checkMerchantHasAll(t *testing.T, m *fakeMerchant, accountID int64, wantTra
 		EventID pgtype.Int8
 	}
 	rows, err := testPool.Query(t.Context(), `
-		SELECT transfers.id, from_account_id, to_account_id, amount, transfers.created_at, events.id
+		SELECT transfers.id, from_account_id, to_account_id, amount, transfers.type, transfers.created_at, events.id
 		FROM transfers LEFT JOIN events ON events.transfer_id = transfers.id
 		WHERE $1 IN (from_account_id, to_account_id)`, accountID)
 	if err != nil {
 		t.Fatalf("read transfers: %v", err)
 	}
 	transfers, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (x row, err error) {
-		err = r.Scan(&x.ID, &x.FromAccountID, &x.ToAccountID, &x.Amount, &x.CreatedAt, &x.EventID)
+		err = r.Scan(&x.ID, &x.FromAccountID, &x.ToAccountID, &x.Amount, &x.Type, &x.CreatedAt, &x.EventID)
 		return x, err
 	})
 	if err != nil {
@@ -153,7 +153,7 @@ func checkMerchantHasAll(t *testing.T, m *fakeMerchant, accountID int64, wantTra
 			t.Errorf("merchant never heard about transfer %d", want.ID)
 			continue
 		}
-		if got.ID != want.ID || got.FromAccountID != want.FromAccountID || got.ToAccountID != want.ToAccountID || got.Amount != want.Amount {
+		if got.ID != want.ID || got.FromAccountID != want.FromAccountID || got.ToAccountID != want.ToAccountID || got.Amount != want.Amount || got.Type != want.Type {
 			t.Errorf("merchant saved %+v, want %+v", got, want.Transfer)
 		}
 	}

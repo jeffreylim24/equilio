@@ -1,0 +1,265 @@
+package main
+
+import (
+	"crypto/rand"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// TestParseTransferRequest_SmallestValues checks that 1 is allowed everywhere 0 is refused: the
+// first account ID on either side, and a 1-cent transfer.
+func TestParseTransferRequest_SmallestValues(t *testing.T) {
+	for _, want := range []transferRequest{
+		{FromAccountID: 1, ToAccountID: 2, Amount: 1, IdempotencyKey: "k"},
+		{FromAccountID: 2, ToAccountID: 1, Amount: 1, IdempotencyKey: "k"},
+	} {
+		body := transferBody(want.FromAccountID, want.ToAccountID, want.Amount)
+		req := httptest.NewRequest(http.MethodPost, "/transfers", strings.NewReader(body))
+		req.Header.Set("Idempotency-Key", want.IdempotencyKey)
+
+		got, err := parseTransferRequest(req)
+		if err != nil {
+			t.Errorf("body %s: error = %v, want none", body, err)
+		}
+		if got != want {
+			t.Errorf("body %s: got %+v, want %+v", body, got, want)
+		}
+	}
+}
+
+// TestCreateTransfer_InvalidBody sends bodies that each break exactly one rule, from an
+// account with enough money, so nothing but that rule's check can produce the 400.
+func TestCreateTransfer_InvalidBody(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 100)
+
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantError string // set only where another check would also answer 400
+	}{
+		// Undecoded fields are 0, so without the JSON check this would be "invalid ID".
+		{"malformed JSON", `{"from_account_id": `, "invalid JSON body"},
+		{"from ID zero", transferBody(0, bob.ID, 10), ""},
+		{"from ID negative", transferBody(-1, bob.ID, 10), ""},
+		{"to ID zero", transferBody(alice.ID, 0, 10), ""},
+		{"to ID negative", transferBody(alice.ID, -1, 10), ""},
+		{"same account", transferBody(alice.ID, alice.ID, 10), ""},
+		{"amount zero", transferBody(alice.ID, bob.ID, 0), ""},
+		{"amount negative", transferBody(alice.ID, bob.ID, -10), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := send(request{
+				method:         http.MethodPost,
+				path:           "/transfers",
+				apiKey:         "Alice-key",
+				idempotencyKey: rand.Text(),
+				body:           tc.body,
+			})
+
+			checkStatus(t, rec, http.StatusBadRequest)
+			if got := errorMessage(t, rec); tc.wantError != "" && got != tc.wantError {
+				t.Errorf("error = %q, want %q", got, tc.wantError)
+			}
+			checkBalances(t, map[int64]int64{fundingID: -100, alice.ID: 100, bob.ID: 0})
+		})
+	}
+}
+
+// TestCreateTransfer_AccountNotFound sends transfers where either side is missing, with the
+// missing ID both below and above the existing one. Locks are taken lowest ID first, so the
+// cases cover both lock orders, and each 404 must name the missing side and ID.
+func TestCreateTransfer_AccountNotFound(t *testing.T) {
+	resetDB(t)
+
+	gone := createAccount(t, "Gone")
+	existing := createAccount(t, "Existing")
+	// Deleted so there is a missing ID below the existing one; IDs are never reused.
+	exec(t, "DELETE FROM accounts WHERE id = $1", gone.ID)
+	missingLow, missingHigh := gone.ID, existing.ID+1
+
+	for _, tc := range []struct {
+		name     string
+		from, to int64
+		want     string
+	}{
+		{"from missing, lower ID", missingLow, existing.ID, fmt.Sprintf("from account %d not found", missingLow)},
+		{"from missing, higher ID", missingHigh, existing.ID, fmt.Sprintf("from account %d not found", missingHigh)},
+		{"to missing, lower ID", existing.ID, missingLow, fmt.Sprintf("to account %d not found", missingLow)},
+		{"to missing, higher ID", existing.ID, missingHigh, fmt.Sprintf("to account %d not found", missingHigh)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := postTransfer("Existing", tc.from, tc.to, 10)
+
+			checkStatus(t, rec, http.StatusNotFound)
+			if got := errorMessage(t, rec); got != tc.want {
+				t.Errorf("error = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestCreateTransfer_NotOwner has Mallory send to their own account from accounts they don't
+// own. Each must be refused with 403 and move nothing.
+func TestCreateTransfer_NotOwner(t *testing.T) {
+	for _, victim := range []string{"Alice", "funding"} {
+		t.Run("from "+victim, func(t *testing.T) {
+			fundingID := resetDB(t)
+			alice := createAccount(t, "Alice")
+			mallory := createAccount(t, "Mallory")
+			seed(t, alice.ID, 500)
+
+			from := alice.ID
+			if victim == "funding" {
+				from = fundingID
+			}
+			// Less than Alice holds, so only the ownership check can refuse it.
+			rec := postTransfer("Mallory", from, mallory.ID, 300)
+
+			checkStatus(t, rec, http.StatusForbidden)
+			checkBalances(t, map[int64]int64{fundingID: -500, alice.ID: 500, mallory.ID: 0})
+		})
+	}
+}
+
+// TestCreateTransfer_ToFundingAccount has Alice send money they own and can afford, so only the
+// receiving account can be the reason it is refused.
+func TestCreateTransfer_ToFundingAccount(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	seed(t, alice.ID, 100)
+
+	rec := postTransfer("Alice", alice.ID, fundingID, 30)
+
+	checkStatus(t, rec, http.StatusForbidden)
+	errorMessage(t, rec)
+	checkBalances(t, map[int64]int64{fundingID: -100, alice.ID: 100})
+	checkTransfersFrom(t, alice.ID, 0)
+}
+
+// TestCreateTransfer_InsufficientBalance sends more than a normal account holds. It must be
+// refused with 409 and leave both balances and the transfers table unchanged.
+func TestCreateTransfer_InsufficientBalance(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 100)
+
+	rec := postTransfer("Alice", alice.ID, bob.ID, 500)
+
+	checkStatus(t, rec, http.StatusConflict)
+	errorMessage(t, rec)
+	checkBalances(t, map[int64]int64{alice.ID: 100, bob.ID: 0})
+	checkTransfersFrom(t, alice.ID, 0)
+}
+
+// TestCreateTransfer_WritesBalancedEntries seeds an account from the funding account, then
+// transfers between two merchants. Every transfer must leave two entries, and the entries must
+// add up to each account's balance.
+func TestCreateTransfer_WritesBalancedEntries(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 1000)
+
+	checkStatus(t, postTransfer("Alice", alice.ID, bob.ID, 300), http.StatusCreated)
+
+	var transfers, entries int64
+	err := testPool.QueryRow(t.Context(),
+		"SELECT (SELECT count(*) FROM transfers), (SELECT count(*) FROM entries)").Scan(&transfers, &entries)
+	if err != nil {
+		t.Fatalf("count transfers and entries: %v", err)
+	}
+	if transfers != 2 || entries != 4 {
+		t.Errorf("got %d transfers and %d entries, want 2 and 4 (the seed and Alice's payment)", transfers, entries)
+	}
+	checkBalances(t, map[int64]int64{fundingID: -1000, alice.ID: 700, bob.ID: 300})
+	checkLedgerClean(t)
+}
+
+// TestCreateTransfer_RollsBackWhenLastEntryFails forces the credit entry, the last ledger write of
+// a transfer, to fail. Both balance updates, the transfer row and the debit entry have run by
+// then, and none of them may stick.
+func TestCreateTransfer_RollsBackWhenLastEntryFails(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 100)
+	blockCredits(t)
+
+	rec := postTransfer("Alice", alice.ID, bob.ID, 30)
+
+	// Any other status means the request never reached the writes.
+	checkStatus(t, rec, http.StatusInternalServerError)
+	checkBalances(t, map[int64]int64{alice.ID: 100, bob.ID: 0})
+	// No transfer row also means no debit entry: an entry can't exist without its transfer.
+	checkTransfersFrom(t, alice.ID, 0)
+}
+
+// TestCreateTransfer_CommitFails lets every write succeed and then fails the COMMIT. The
+// response must be a 500: a 201 would tell the merchant that money moved when none did.
+func TestCreateTransfer_CommitFails(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 100)
+	failCommits(t, "entries")
+
+	rec := postTransfer("Alice", alice.ID, bob.ID, 30)
+
+	checkStatus(t, rec, http.StatusInternalServerError)
+	checkBalances(t, map[int64]int64{fundingID: -100, alice.ID: 100, bob.ID: 0})
+	checkLedgerClean(t)
+}
+
+// TestCreateTransfer_ConcurrentWithdrawals sends 50 simultaneous 10-cent transfers from an
+// account holding 100, so exactly 10 can succeed and the other 40 must be refused with 409.
+func TestCreateTransfer_ConcurrentWithdrawals(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 100)
+
+	recs := sendAtOnce(50, func(int) *httptest.ResponseRecorder {
+		return postTransfer("Alice", alice.ID, bob.ID, 10)
+	})
+
+	got := countStatuses(recs)
+	if got[http.StatusCreated] != 10 || got[http.StatusConflict] != 40 {
+		t.Errorf("statuses = %v, want 10 x 201, 40 x 409", got)
+	}
+	checkBalances(t, map[int64]int64{alice.ID: 0, bob.ID: 100})
+	checkTransfersFrom(t, alice.ID, 10)
+	checkLedgerClean(t)
+}
+
+// TestCreateTransfer_Crossfire sends 50 simultaneous 10-cent transfers between two accounts
+// holding 1000 each, half Alice→Bob and half Bob→Alice. Neither balance can run short, so every transfer
+// must succeed and both balances end where they started.
+func TestCreateTransfer_Crossfire(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 1000)
+	seed(t, bob.ID, 1000)
+
+	recs := sendAtOnce(50, func(i int) *httptest.ResponseRecorder {
+		if i%2 == 0 {
+			return postTransfer("Alice", alice.ID, bob.ID, 10)
+		}
+		return postTransfer("Bob", bob.ID, alice.ID, 10)
+	})
+
+	if got := countStatuses(recs); got[http.StatusCreated] != 50 {
+		t.Errorf("statuses = %v, want 50 x 201", got)
+	}
+	checkBalances(t, map[int64]int64{alice.ID: 1000, bob.ID: 1000})
+	checkTransfersFrom(t, alice.ID, 25)
+	checkTransfersFrom(t, bob.ID, 25)
+	checkLedgerClean(t)
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jeffreylim24/equilio/backend/db"
 )
@@ -45,9 +47,31 @@ func createAccount(t *testing.T, name string) db.Account {
 // seed gives an account money the way it really enters the system, so it has ledger entries.
 func seed(t *testing.T, accountID, amount int64) {
 	t.Helper()
-	if _, err := deposit(t.Context(), testPool, accountID, amount); err != nil {
+	if _, err := commitDeposit(t, accountID, amount); err != nil {
 		t.Fatalf("seed account %d: %v", accountID, err)
 	}
+}
+
+// commitDeposit runs deposit for the account's own merchant in its own transaction and commits it.
+func commitDeposit(t *testing.T, accountID, amount int64) (db.Transfer, error) {
+	t.Helper()
+	tx, err := testPool.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer tx.Rollback(context.Background())
+	q := db.New(tx)
+
+	// A missing account has no owner to look up, and is for deposit to refuse.
+	acc, err := q.GetAccountByID(t.Context(), accountID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("read account %d: %v", accountID, err)
+	}
+	transfer, err := deposit(t.Context(), q, acc.MerchantID.Int64, accountID, amount)
+	if err != nil {
+		return db.Transfer{}, err
+	}
+	return transfer, tx.Commit(t.Context())
 }
 
 // checkBalances compares stored balances with want, which maps account ID to balance.
