@@ -43,31 +43,82 @@ func sendInternalError(w http.ResponseWriter, label string, err error) {
 	sendError(w, http.StatusInternalServerError, "internal error")
 }
 
+// clientError is a request the client got wrong: the status to answer with, and a message that
+// is safe to send back.
+type clientError struct {
+	status int
+	msg    string
+}
+
+func (e *clientError) Error() string {
+	return e.msg
+}
+
+// badRequest returns the *clientError of a 400.
+func badRequest(msg string) error {
+	return &clientError{status: http.StatusBadRequest, msg: msg}
+}
+
+// sendFailure answers a request that failed with err: a *clientError with its own status, a
+// missing account with a 404, and anything else as an internal error logged under label.
+func sendFailure(w http.ResponseWriter, label string, err error) {
+	var client *clientError
+	var notFound *accountNotFoundError
+	switch {
+	case errors.As(err, &client):
+		sendError(w, client.status, client.msg)
+	case errors.As(err, &notFound):
+		sendError(w, http.StatusNotFound, notFound.Error())
+	default:
+		sendInternalError(w, label, err)
+	}
+}
+
+// decodeBody reads the JSON body into v.
+func decodeBody(r *http.Request, v any) error {
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		return badRequest("invalid JSON body")
+	}
+	return nil
+}
+
+// maxNameChars counts characters, not bytes, like the CHECK constraints on the name columns.
+const maxNameChars = 200
+
+// checkName validates the name of a merchant or an account.
+func checkName(name string) error {
+	// The DB's CHECKs are the real guarantee for blank and long names; these give a clear 400.
+	if strings.TrimSpace(name) == "" {
+		return badRequest("name must be non-empty")
+	}
+	if utf8.RuneCountInString(name) > maxNameChars {
+		return badRequest(fmt.Sprintf("name must be at most %d characters", maxNameChars))
+	}
+	// Valid in JSON, but Postgres can't store it in text.
+	if strings.ContainsRune(name, 0) {
+		return badRequest("name must not contain a null character")
+	}
+	return nil
+}
+
 // handleCreateAccount handles POST /accounts. The body is {"name": "..."};
 // it returns 201 with the new account, owned by the calling merchant. Balance
 // always starts at 0: the API never creates money.
 //
 // Errors:
-//   - 400: malformed JSON, or a name that is blank or contains a null character
+//   - 400: malformed JSON, or a name that is blank, over 200 characters or contains a null character
 //   - 401: missing or invalid API key
 func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, merchantID int64) {
 	var req struct {
 		Name string `json:"name"`
 	}
 
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		sendError(w, http.StatusBadRequest, "invalid JSON body")
+	if err := decodeBody(r, &req); err != nil {
+		sendFailure(w, "create account", err)
 		return
 	}
-
-	// The DB's name_not_blank CHECK is the real guarantee; this gives a clear 400.
-	if strings.TrimSpace(req.Name) == "" {
-		sendError(w, http.StatusBadRequest, "name must be non-empty")
-		return
-	}
-	// Valid in JSON, but Postgres can't store it in text.
-	if strings.ContainsRune(req.Name, 0) {
-		sendError(w, http.StatusBadRequest, "name must not contain a null character")
+	if err := checkName(req.Name); err != nil {
+		sendFailure(w, "create account", err)
 		return
 	}
 
@@ -128,32 +179,32 @@ type transferRequest struct {
 }
 
 // parseTransferRequest reads and validates the body and the Idempotency-Key header. Its
-// errors are the client's fault, and their text is safe to send back.
+// errors are all *clientError.
 func parseTransferRequest(r *http.Request) (transferRequest, error) {
 	var req transferRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		return req, errors.New("invalid JSON body")
+	if err := decodeBody(r, &req); err != nil {
+		return req, err
 	}
 	if req.FromAccountID <= 0 || req.ToAccountID <= 0 {
-		return req, errors.New("invalid ID")
+		return req, badRequest("invalid ID")
 	}
 	if req.FromAccountID == req.ToAccountID {
-		return req, errors.New("cannot transfer to the same account")
+		return req, badRequest("cannot transfer to the same account")
 	}
 	if req.Amount <= 0 {
-		return req, errors.New("invalid amount")
+		return req, badRequest("invalid amount")
 	}
 
 	req.IdempotencyKey = r.Header.Get("Idempotency-Key")
 	if req.IdempotencyKey == "" {
-		return req, errors.New("missing Idempotency-Key header")
+		return req, badRequest("missing Idempotency-Key header")
 	}
 	if len(req.IdempotencyKey) > maxIdempotencyKeyBytes {
-		return req, fmt.Errorf("Idempotency-Key must be at most %d bytes", maxIdempotencyKeyBytes)
+		return req, badRequest(fmt.Sprintf("Idempotency-Key must be at most %d bytes", maxIdempotencyKeyBytes))
 	}
 	// Unlike JSON text, a header can hold any bytes, and Postgres only stores valid UTF-8.
 	if !utf8.ValidString(req.IdempotencyKey) {
-		return req, errors.New("Idempotency-Key must be valid UTF-8")
+		return req, badRequest("Idempotency-Key must be valid UTF-8")
 	}
 	return req, nil
 }
@@ -176,7 +227,7 @@ func parseTransferRequest(r *http.Request) (transferRequest, error) {
 func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, merchantID int64) {
 	req, err := parseTransferRequest(r)
 	if err != nil {
-		sendError(w, http.StatusBadRequest, err.Error())
+		sendFailure(w, "create transfer", err)
 		return
 	}
 
@@ -200,13 +251,8 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, me
 
 	// Locked so the balance check sees the committed balance, not a stale one.
 	fromAccount, toAccount, err := lockAccounts(r.Context(), qtx, req.FromAccountID, req.ToAccountID)
-	var notFound *accountNotFoundError
-	if errors.As(err, &notFound) {
-		sendError(w, http.StatusNotFound, notFound.Error())
-		return
-	}
 	if err != nil {
-		sendInternalError(w, "create transfer", err)
+		sendFailure(w, "create transfer", err)
 		return
 	}
 

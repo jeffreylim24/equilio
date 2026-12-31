@@ -7,7 +7,33 @@ package db
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const createMerchant = `-- name: CreateMerchant :one
+INSERT INTO merchants (name, api_key_hash)
+VALUES ($1, $2)
+RETURNING id, name, created_at
+`
+
+type CreateMerchantParams struct {
+	Name       string `json:"name"`
+	ApiKeyHash []byte `json:"api_key_hash"`
+}
+
+type CreateMerchantRow struct {
+	ID        int64              `json:"id"`
+	Name      string             `json:"name"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) CreateMerchant(ctx context.Context, arg CreateMerchantParams) (CreateMerchantRow, error) {
+	row := q.db.QueryRow(ctx, createMerchant, arg.Name, arg.ApiKeyHash)
+	var i CreateMerchantRow
+	err := row.Scan(&i.ID, &i.Name, &i.CreatedAt)
+	return i, err
+}
 
 const getMerchantIDByHash = `-- name: GetMerchantIDByHash :one
 SELECT id FROM merchants

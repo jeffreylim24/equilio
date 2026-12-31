@@ -72,6 +72,41 @@ func TestAccountOwnerRule(t *testing.T) {
 	}
 }
 
+// TestNameLengthRule inserts with direct SQL, because the API refuses a long name before the
+// database sees it. The names are two-byte characters: the limit counts characters.
+func TestNameLengthRule(t *testing.T) {
+	resetDB(t)
+	aliceID := createMerchant(t, "Alice", "alice-key")
+
+	for _, tc := range []struct {
+		table, sql string
+		args       []any // after the name
+	}{
+		{"merchants", "INSERT INTO merchants (name, api_key_hash) VALUES ($1, sha256($2))", []any{[]byte("long-name-key")}},
+		{"accounts", "INSERT INTO accounts (name, merchant_id) VALUES ($1, $2)", []any{aliceID}},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			insert := func(characters int) error {
+				args := append([]any{strings.Repeat("é", characters)}, tc.args...)
+				_, err := testPool.Exec(t.Context(), tc.sql, args...)
+				return err
+			}
+
+			// The constraint's name, so a refusal for another reason can't pass.
+			var pgErr *pgconn.PgError
+			if err := insert(201); !errors.As(err, &pgErr) {
+				t.Fatalf("201 characters: want a Postgres error, got %v", err)
+			}
+			if pgErr.ConstraintName != "name_not_too_long" {
+				t.Errorf("constraint = %q, want %q", pgErr.ConstraintName, "name_not_too_long")
+			}
+			if err := insert(200); err != nil {
+				t.Errorf("200 characters: %v", err)
+			}
+		})
+	}
+}
+
 // TestEvents_OnePerTransferAndType saves a second event for the same transfer. The two would
 // have different IDs, so the merchant couldn't tell that they are the same payment.
 func TestEvents_OnePerTransferAndType(t *testing.T) {

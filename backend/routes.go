@@ -6,6 +6,7 @@ import "net/http"
 // tests call it too, so they go through the same method and path matching as production.
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /merchants", s.handleCreateMerchant) // sign-up: the caller has no key yet
 	mux.HandleFunc("POST /accounts", s.requireMerchant(s.handleCreateAccount))
 	mux.HandleFunc("GET /accounts/{id}", s.requireMerchant(s.handleGetAccountByID))
 	mux.HandleFunc("POST /transfers", s.requireMerchant(s.handleCreateTransfer))
