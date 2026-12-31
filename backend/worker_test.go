@@ -69,8 +69,8 @@ func TestClaimNextDelivery_ReturnsWhatToSend(t *testing.T) {
 
 	got := claim(t, db.New(testPool), 1)
 
-	if got.Url != "alice-shop" || got.EventID != 1 || got.EventType != "transfer.created" {
-		t.Errorf("claimed %+v, want event 1, transfer.created, to alice-shop", got)
+	if got.Url != "alice-shop" || got.EventID != 1 || got.EventType != "deposit.created" {
+		t.Errorf("claimed %+v, want event 1, deposit.created, to alice-shop", got)
 	}
 	if !got.LeaseID.Valid {
 		t.Error("claim has no lease ID")
@@ -235,8 +235,8 @@ func TestDeliverNext_SendsEvent(t *testing.T) {
 	if err := json.Unmarshal(body, &got); err != nil {
 		t.Fatalf("decode body: %v (body: %s)", err, body)
 	}
-	if got.ID != 1 || got.Type != "transfer.created" || got.Data.ID != 1 || got.Data.Amount != 500 {
-		t.Errorf("body = %s, want event 1, transfer.created, transfer 1 of 500", body)
+	if got.ID != 1 || got.Type != "deposit.created" || got.Data.ID != 1 || got.Data.Amount != 500 {
+		t.Errorf("body = %s, want event 1, deposit.created, transfer 1 of 500", body)
 	}
 	if err := verifyWebhook(webhookSecret(url), signature, body, time.Now()); err != nil {
 		t.Errorf("verify signature %q: %v", signature, err)

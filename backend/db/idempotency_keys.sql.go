@@ -12,19 +12,25 @@ import (
 )
 
 const claimIdempotencyKey = `-- name: ClaimIdempotencyKey :execrows
-INSERT INTO idempotency_keys (merchant_id, idempotency_key, request_body)
-VALUES ($1, $2, $3)
+INSERT INTO idempotency_keys (merchant_id, idempotency_key, operation, request_body)
+VALUES ($1, $2, $3, $4)
 ON CONFLICT (merchant_id, idempotency_key) DO NOTHING
 `
 
 type ClaimIdempotencyKeyParams struct {
 	MerchantID     int64  `json:"merchant_id"`
 	IdempotencyKey string `json:"idempotency_key"`
+	Operation      string `json:"operation"`
 	RequestBody    []byte `json:"request_body"`
 }
 
 func (q *Queries) ClaimIdempotencyKey(ctx context.Context, arg ClaimIdempotencyKeyParams) (int64, error) {
-	result, err := q.db.Exec(ctx, claimIdempotencyKey, arg.MerchantID, arg.IdempotencyKey, arg.RequestBody)
+	result, err := q.db.Exec(ctx, claimIdempotencyKey,
+		arg.MerchantID,
+		arg.IdempotencyKey,
+		arg.Operation,
+		arg.RequestBody,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -32,13 +38,14 @@ func (q *Queries) ClaimIdempotencyKey(ctx context.Context, arg ClaimIdempotencyK
 }
 
 const getStoredResponse = `-- name: GetStoredResponse :one
-SELECT response_status, response_body, (request_body = $1)::boolean AS same_body
+SELECT response_status, response_body, (request_body = $1 AND operation = $2)::boolean AS same_request
 FROM idempotency_keys
-WHERE merchant_id = $2 AND idempotency_key = $3
+WHERE merchant_id = $3 AND idempotency_key = $4
 `
 
 type GetStoredResponseParams struct {
 	RequestBody    []byte `json:"request_body"`
+	Operation      string `json:"operation"`
 	MerchantID     int64  `json:"merchant_id"`
 	IdempotencyKey string `json:"idempotency_key"`
 }
@@ -46,13 +53,18 @@ type GetStoredResponseParams struct {
 type GetStoredResponseRow struct {
 	ResponseStatus pgtype.Int4 `json:"response_status"`
 	ResponseBody   []byte      `json:"response_body"`
-	SameBody       bool        `json:"same_body"`
+	SameRequest    bool        `json:"same_request"`
 }
 
 func (q *Queries) GetStoredResponse(ctx context.Context, arg GetStoredResponseParams) (GetStoredResponseRow, error) {
-	row := q.db.QueryRow(ctx, getStoredResponse, arg.RequestBody, arg.MerchantID, arg.IdempotencyKey)
+	row := q.db.QueryRow(ctx, getStoredResponse,
+		arg.RequestBody,
+		arg.Operation,
+		arg.MerchantID,
+		arg.IdempotencyKey,
+	)
 	var i GetStoredResponseRow
-	err := row.Scan(&i.ResponseStatus, &i.ResponseBody, &i.SameBody)
+	err := row.Scan(&i.ResponseStatus, &i.ResponseBody, &i.SameRequest)
 	return i, err
 }
 

@@ -125,3 +125,34 @@ func TestEvents_OnePerTransferAndType(t *testing.T) {
 		t.Errorf("constraint = %q, want %q", pgErr.ConstraintName, "one_event_per_type")
 	}
 }
+
+// TestOperationRules inserts an unknown kind of movement with direct SQL, because the Go code only
+// has the three known ones.
+func TestOperationRules(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+
+	for _, tc := range []struct {
+		constraint, sql string
+		args            []any // after the kind
+	}{
+		{"type_known", "INSERT INTO transfers (type, from_account_id, to_account_id, amount) VALUES ($1, $2, $3, 10)",
+			[]any{alice.ID, bob.ID}},
+		{"operation_known", "INSERT INTO idempotency_keys (operation, merchant_id, idempotency_key, request_body) VALUES ($1, $2, 'k', '{}')",
+			[]any{alice.MerchantID}},
+	} {
+		t.Run(tc.constraint, func(t *testing.T) {
+			_, err := testPool.Exec(t.Context(), tc.sql, append([]any{"refund"}, tc.args...)...)
+
+			// The constraint's name, so a refusal for another reason can't pass.
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) {
+				t.Fatalf("want a Postgres error, got %v", err)
+			}
+			if pgErr.ConstraintName != tc.constraint {
+				t.Errorf("constraint = %q, want %q", pgErr.ConstraintName, tc.constraint)
+			}
+		})
+	}
+}

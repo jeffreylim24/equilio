@@ -5,10 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jeffreylim24/equilio/backend/db"
+)
+
+// operation is the kind of money movement. It is saved on the transfer and on the idempotency
+// key, and names the event.
+type operation string
+
+const (
+	opTransfer   operation = "transfer"
+	opDeposit    operation = "deposit"
+	opWithdrawal operation = "withdrawal"
 )
 
 // accountNotFoundError says which side of a transfer names an account that doesn't exist.
@@ -57,7 +67,7 @@ func lockAccounts(ctx context.Context, q *db.Queries, fromID, toID int64) (from,
 //
 // q must be in a transaction that has locked both accounts, and the caller must already
 // have checked that the from account may send this amount.
-func moveMoney(ctx context.Context, q *db.Queries, fromID, toID, amount int64) (db.Transfer, error) {
+func moveMoney(ctx context.Context, q *db.Queries, op operation, fromID, toID, amount int64) (db.Transfer, error) {
 	if _, err := q.DeductAccountBalance(ctx, db.DeductAccountBalanceParams{Amount: amount, ID: fromID}); err != nil {
 		return db.Transfer{}, fmt.Errorf("deduct balance: %w", err)
 	}
@@ -69,6 +79,7 @@ func moveMoney(ctx context.Context, q *db.Queries, fromID, toID, amount int64) (
 		FromAccountID: fromID,
 		ToAccountID:   toID,
 		Amount:        amount,
+		Type:          string(op),
 	})
 	if err != nil {
 		return db.Transfer{}, fmt.Errorf("create transfer: %w", err)
@@ -87,8 +98,8 @@ func moveMoney(ctx context.Context, q *db.Queries, fromID, toID, amount int64) (
 	return transfer, nil
 }
 
-// saveEvent saves the transfer.created event for a transfer. q must be in the transfer's
-// transaction, so that both are saved or neither is.
+// saveEvent saves the event for a transfer, named after its type, such as deposit.created. q must
+// be in the transfer's transaction, so that both are saved or neither is.
 func saveEvent(ctx context.Context, q *db.Queries, transfer db.Transfer) error {
 	payload, err := json.Marshal(transfer)
 	if err != nil {
@@ -96,7 +107,7 @@ func saveEvent(ctx context.Context, q *db.Queries, transfer db.Transfer) error {
 	}
 	err = q.CreateEvent(ctx, db.CreateEventParams{
 		TransferID: transfer.ID,
-		Type:       "transfer.created",
+		Type:       transfer.Type + ".created",
 		Payload:    payload,
 	})
 	if err != nil {
@@ -105,32 +116,49 @@ func saveEvent(ctx context.Context, q *db.Queries, transfer db.Transfer) error {
 	return nil
 }
 
-// deposit brings amount cents into the system: a transfer from the funding account to
-// accountID. It has no balance check, because the funding account may go negative.
+// transferBetween moves amount cents from one account to another on behalf of the merchant, who
+// must own the from account. It refuses with a *clientError or an *accountNotFoundError.
 //
-// It must never be reachable by merchants, since it creates money. It is not idempotent:
-// calling it twice deposits twice.
-func deposit(ctx context.Context, pool *pgxpool.Pool, accountID, amount int64) (db.Transfer, error) {
-	tx, err := pool.Begin(ctx)
+// q must be in a transaction, which the caller commits.
+func transferBetween(ctx context.Context, q *db.Queries, merchantID, fromID, toID, amount int64) (db.Transfer, error) {
+	// Locked so the balance check sees the committed balance, not a stale one.
+	from, to, err := lockAccounts(ctx, q, fromID, toID)
 	if err != nil {
-		return db.Transfer{}, fmt.Errorf("begin: %w", err)
+		return db.Transfer{}, err
 	}
-	defer tx.Rollback(ctx)
-	q := db.New(tx)
 
+	// Money must not leave the system as a payment.
+	if to.IsFunding {
+		return db.Transfer{}, &clientError{status: http.StatusForbidden, msg: "cannot transfer to the funding account"}
+	}
+	// Before the balance check, so a 409 can't be used to probe someone else's balance.
+	if !isOwnedBy(from, merchantID) {
+		return db.Transfer{}, &clientError{status: http.StatusForbidden, msg: "from account belongs to another merchant"}
+	}
+	if amount > from.Balance {
+		return db.Transfer{}, &clientError{status: http.StatusConflict, msg: "insufficient balance"}
+	}
+	return moveMoney(ctx, q, opTransfer, fromID, toID, amount)
+}
+
+// deposit brings amount cents into the system: a transfer from the funding account to
+// accountID, which the merchant must own. It has no balance check, because the funding account
+// may go negative. It refuses with a *clientError or an *accountNotFoundError.
+//
+// q must be in a transaction, which the caller commits. It creates money and is not idempotent
+// by itself: calling it twice deposits twice.
+func deposit(ctx context.Context, q *db.Queries, merchantID, accountID, amount int64) (db.Transfer, error) {
 	fundingID, err := q.GetFundingAccountID(ctx)
 	if err != nil {
 		return db.Transfer{}, fmt.Errorf("get funding account: %w", err)
 	}
-	if _, _, err := lockAccounts(ctx, q, fundingID, accountID); err != nil {
-		return db.Transfer{}, err
-	}
-	transfer, err := moveMoney(ctx, q, fundingID, accountID, amount)
+	_, account, err := lockAccounts(ctx, q, fundingID, accountID)
 	if err != nil {
 		return db.Transfer{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return db.Transfer{}, fmt.Errorf("commit: %w", err)
+	// The funding account has no owner, so this refuses it too.
+	if !isOwnedBy(account, merchantID) {
+		return db.Transfer{}, &clientError{status: http.StatusForbidden, msg: "account belongs to another merchant"}
 	}
-	return transfer, nil
+	return moveMoney(ctx, q, opDeposit, fundingID, accountID, amount)
 }

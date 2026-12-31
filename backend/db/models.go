@@ -48,6 +48,7 @@ type Event struct {
 type IdempotencyKey struct {
 	MerchantID     int64              `json:"merchant_id"`
 	IdempotencyKey string             `json:"idempotency_key"`
+	Operation      string             `json:"operation"`
 	RequestBody    []byte             `json:"request_body"`
 	ResponseStatus pgtype.Int4        `json:"response_status"`
 	ResponseBody   []byte             `json:"response_body"`
@@ -66,6 +67,7 @@ type Transfer struct {
 	FromAccountID int64              `json:"from_account_id"`
 	ToAccountID   int64              `json:"to_account_id"`
 	Amount        int64              `json:"amount"`
+	Type          string             `json:"type"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 }
 

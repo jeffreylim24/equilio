@@ -103,7 +103,7 @@ func TestReconcile_FindsPlantedDamage(t *testing.T) {
 		{"transfer with no entries", func(t *testing.T, l ledger) Report {
 			var ghost int64
 			err := testPool.QueryRow(t.Context(),
-				"INSERT INTO transfers (from_account_id, to_account_id, amount) VALUES ($1, $2, 99) RETURNING id",
+				"INSERT INTO transfers (from_account_id, to_account_id, amount, type) VALUES ($1, $2, 99, 'transfer') RETURNING id",
 				l.alice, l.bob).Scan(&ghost)
 			if err != nil {
 				t.Fatalf("insert ghost transfer: %v", err)
