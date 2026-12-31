@@ -215,7 +215,7 @@ equilio/
     ├── merchants.go             sign-up
     ├── accounts.go              create (up to the limit), list and read accounts
     ├── idempotency.go           claim a key, replay or save its response
-    ├── transfer.go              locking, moving money, saving events, internal deposits
+    ├── money.go                 locking, moving money, saving events, internal deposits
     │
     │   # Webhooks: run in the background
     ├── loop.go                  the loop that the relay and the workers run in
