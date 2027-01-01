@@ -11,7 +11,7 @@ const defaultPort = "8080"
 type config struct {
 	databaseURL string
 	port        string
-	// devMode lets webhooks go to private addresses, such as this machine.
+	// devMode allows webhook URLs that are http or private addresses, such as this machine.
 	devMode bool
 }
 

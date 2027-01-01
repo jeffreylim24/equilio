@@ -19,6 +19,8 @@ import (
 type Server struct {
 	queries *db.Queries
 	pool    *pgxpool.Pool
+	// devMode lets merchants register URLs that are http, on any port or on private addresses.
+	devMode bool
 }
 
 // sendJSON writes v as a JSON response with the given status code.

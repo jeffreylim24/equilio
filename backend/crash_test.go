@@ -11,6 +11,7 @@ import (
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,6 +181,49 @@ func TestServer_RefusesPrivateMerchant(t *testing.T) {
 	}
 }
 
+// TestServer_RegisterFollowsDevMode registers URLs on the real server. Only in dev mode may it
+// take one that is http, or on a private address.
+func TestServer_RegisterFollowsDevMode(t *testing.T) {
+	server := buildServer(t)
+
+	register := func(t *testing.T, webhookURL string) int {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.baseURL+"/webhook-endpoints",
+			strings.NewReader(fmt.Sprintf(`{"url": %q}`, webhookURL)))
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer Alice-key")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("register %s: %v", webhookURL, err)
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
+
+	for _, tc := range []struct {
+		devMode string
+		status  int
+	}{
+		{"", http.StatusBadRequest},
+		{"true", http.StatusCreated},
+	} {
+		t.Run("DEV_MODE="+tc.devMode, func(t *testing.T) {
+			resetDB(t)
+			createMerchant(t, "Alice", "Alice-key")
+			server.devMode = tc.devMode
+			server.start(t)
+
+			for _, webhookURL := range []string{"http://example.com/hook", "https://10.0.0.1/hook"} {
+				if got := register(t, webhookURL); got != tc.status {
+					t.Errorf("registering %s: status = %d, want %d", webhookURL, got, tc.status)
+				}
+			}
+		})
+	}
+}
+
 // TestKillServer kills the real server with kill -9 at the worst moments, starts it again, and
 // checks that Alice heard about every payment exactly once.
 func TestKillServer(t *testing.T) {
@@ -198,8 +242,8 @@ func TestKillServer(t *testing.T) {
 		alice, _, m := setup(t)
 		seed(t, alice.ID, 500)
 
-		// A new delivery has to check that its endpoint exists, which waits for this lock. So the
-		// relay stops halfway, after locking the event.
+		// The relay locks each URL before adding its delivery, which waits for this lock. So it
+		// stops halfway, after locking the event.
 		blocker, err := testPool.Begin(t.Context())
 		if err != nil {
 			t.Fatalf("begin: %v", err)

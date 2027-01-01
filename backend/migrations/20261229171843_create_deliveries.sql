@@ -9,7 +9,7 @@ CREATE TABLE deliveries (
   locked_until          TIMESTAMPTZ,
   lease_id              UUID,
   created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT status_valid                CHECK (status IN ('pending', 'processing', 'delivered', 'failed')),
+  CONSTRAINT status_valid                CHECK (status IN ('pending', 'processing', 'delivered', 'failed', 'canceled')),
   -- Without an end time, a crashed worker's delivery would stay claimed forever.
   CONSTRAINT processing_has_lease        CHECK (status <> 'processing' OR (locked_until IS NOT NULL AND lease_id IS NOT NULL)),
   CONSTRAINT one_delivery_per_endpoint   UNIQUE (event_id, webhook_endpoint_id)

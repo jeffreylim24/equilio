@@ -11,6 +11,18 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const cancelDeliveries = `-- name: CancelDeliveries :exec
+UPDATE deliveries
+SET status = 'canceled', lease_id = NULL, locked_until = NULL
+WHERE webhook_endpoint_id = $1 AND status IN ('pending', 'processing')
+`
+
+// For a URL being switched off. Without its lease, a send that is under way can't record a result.
+func (q *Queries) CancelDeliveries(ctx context.Context, webhookEndpointID int64) error {
+	_, err := q.db.Exec(ctx, cancelDeliveries, webhookEndpointID)
+	return err
+}
+
 const claimNextDelivery = `-- name: ClaimNextDelivery :one
 UPDATE deliveries
 SET status = 'processing',
@@ -83,10 +95,18 @@ WHERE webhook_endpoints.merchant_id IN (
   JOIN accounts ON accounts.id IN (transfers.from_account_id, transfers.to_account_id)
   WHERE events.id = $1
 )
+  AND webhook_endpoints.disabled_at IS NULL
+ORDER BY webhook_endpoints.id
+FOR SHARE OF webhook_endpoints
 `
 
-// One pending delivery for each URL of the merchants on either side of the event's transfer.
+// One pending delivery for each active URL of the merchants on either side of the event's transfer.
 // IN lists each endpoint once, even when both accounts belong to the same merchant.
+//
+// FOR SHARE keeps a URL from being switched off until the deliveries are committed, where its
+// cancel can see them. If the URL is being switched off already, this waits, and then checks
+// disabled_at again on the new version of the row. The foreign key's own lock does neither.
+// ORDER BY makes every relay lock the URLs in the same order.
 func (q *Queries) CreateDeliveries(ctx context.Context, eventID int64) error {
 	_, err := q.db.Exec(ctx, createDeliveries, eventID)
 	return err
@@ -103,8 +123,8 @@ type MarkDeliveredParams struct {
 	LeaseID pgtype.UUID `json:"lease_id"`
 }
 
-// This query and the two below change nothing (0 rows) if another worker has claimed the delivery
-// since.
+// This query and the two below change nothing (0 rows) if the delivery has lost this lease since:
+// another worker has claimed it, or its URL has been switched off.
 func (q *Queries) MarkDelivered(ctx context.Context, arg MarkDeliveredParams) (int64, error) {
 	result, err := q.db.Exec(ctx, markDelivered, arg.ID, arg.LeaseID)
 	if err != nil {

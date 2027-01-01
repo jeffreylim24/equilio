@@ -77,4 +77,5 @@ type WebhookEndpoint struct {
 	Url        string             `json:"url"`
 	Secret     string             `json:"secret"`
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+	DisabledAt pgtype.Timestamptz `json:"disabled_at"`
 }
