@@ -11,6 +11,7 @@ import (
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ type serverProcess struct {
 	baseURL string
 	cmd     *osexec.Cmd
 	log     bytes.Buffer
+	devMode string // the server's DEV_MODE
 }
 
 // serverAppName marks the server's connections, so the tests can tell them from their own.
@@ -33,10 +35,11 @@ const serverAppName = "equilio-crash-test"
 // isServer picks out those connections in pg_stat_activity, which lists every database.
 const isServer = "application_name = '" + serverAppName + "' AND datname = current_database()"
 
-// buildServer compiles the server. Call start to run it.
+// buildServer compiles the server. Call start to run it. It runs in dev mode, because the tests'
+// merchants are on this machine.
 func buildServer(t *testing.T) *serverProcess {
 	t.Helper()
-	s := &serverProcess{binary: filepath.Join(t.TempDir(), "server")}
+	s := &serverProcess{binary: filepath.Join(t.TempDir(), "server"), devMode: "true"}
 	if out, err := osexec.Command("go", "build", "-o", s.binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build server: %v\n%s", err, out)
 	}
@@ -66,7 +69,8 @@ func (s *serverProcess) start(t *testing.T) {
 	s.baseURL = "http://" + addr
 	s.log.Reset()
 	s.cmd = osexec.Command(s.binary)
-	s.cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL.String(), "PORT="+port)
+	s.cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL.String(), "PORT="+port,
+		"DEV_MODE="+s.devMode) // set even when empty, to override ours
 	s.cmd.Stdout, s.cmd.Stderr = &s.log, &s.log
 	if err := s.cmd.Start(); err != nil {
 		t.Fatalf("start server: %v", err)
@@ -156,6 +160,23 @@ func checkMerchantHasAll(t *testing.T, m *fakeMerchant, accountID int64, wantTra
 		if got.ID != want.ID || got.FromAccountID != want.FromAccountID || got.ToAccountID != want.ToAccountID || got.Amount != want.Amount || got.Type != want.Type {
 			t.Errorf("merchant saved %+v, want %+v", got, want.Transfer)
 		}
+	}
+}
+
+// TestServer_RefusesPrivateMerchant runs the real server without dev mode, as production does. It
+// must not send to a merchant on this machine.
+func TestServer_RefusesPrivateMerchant(t *testing.T) {
+	server := buildServer(t)
+	server.devMode = ""
+	var received atomic.Int32
+	createDeliveries(t, startMerchant(t, func(http.ResponseWriter, *http.Request) { received.Add(1) }))
+
+	server.start(t)
+	// Back to pending after one attempt, so the worker has tried and failed.
+	waitFor(t, "SELECT count(*) FROM deliveries WHERE status = 'pending' AND attempts = 1", 1)
+
+	if n := received.Load(); n != 0 {
+		t.Errorf("merchant on this machine received %d requests, want 0", n)
 	}
 }
 

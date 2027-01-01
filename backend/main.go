@@ -2,7 +2,8 @@
 // move money between them over HTTP. The relay and the webhook workers run in the
 // background of the same process.
 //
-// It reads DATABASE_URL (required) and PORT (default 8080) from the environment.
+// It reads DATABASE_URL (required), PORT (default 8080) and DEV_MODE from the environment.
+// DEV_MODE=true lets webhooks go to private addresses, for local development only.
 package main
 
 import (
@@ -16,24 +17,17 @@ import (
 	"github.com/jeffreylim24/equilio/backend/db"
 )
 
-const defaultPort = "8080"
-
 func main() {
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		log.Fatal("DATABASE_URL is required")
-	}
-
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = defaultPort
+	cfg, err := loadConfig(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	// Bounds startup only. Handlers must use r.Context(): this one expires after 5 s.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := pgxpool.New(ctx, dbURL)
+	pool, err := pgxpool.New(ctx, cfg.databaseURL)
 	if err != nil {
 		log.Fatalf("parse DATABASE_URL: %v", err)
 	}
@@ -46,10 +40,10 @@ func main() {
 
 	// Never canceled: both are safe to stop at any point, so they end with the process.
 	go runRelay(context.Background(), pool)
-	go runWorkers(context.Background(), pool)
+	go runWorkers(context.Background(), pool, newWebhookClient(cfg.devMode))
 
 	srv := &Server{queries: db.New(pool), pool: pool}
 
-	log.Printf("listening on %v", port)
-	log.Fatal(http.ListenAndServe(":"+port, srv.routes()))
+	log.Printf("listening on %v", cfg.port)
+	log.Fatal(http.ListenAndServe(":"+cfg.port, srv.routes()))
 }

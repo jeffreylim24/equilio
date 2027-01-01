@@ -219,7 +219,7 @@ func TestDeliverNext_SendsEvent(t *testing.T) {
 	})
 	createDeliveries(t, url)
 
-	found, err := deliverNext(t.Context(), testPool, newWebhookClient())
+	found, err := deliverNext(t.Context(), testPool, testClient())
 	if !found || err != nil {
 		t.Fatalf("deliverNext = %t, %v, want true and no error", found, err)
 	}
@@ -246,7 +246,7 @@ func TestDeliverNext_SendsEvent(t *testing.T) {
 	}
 	checkDeliveryStatus(t, "delivered")
 
-	if found, err := deliverNext(t.Context(), testPool, newWebhookClient()); found || err != nil {
+	if found, err := deliverNext(t.Context(), testPool, testClient()); found || err != nil {
 		t.Errorf("second deliverNext = %t, %v, want nothing left to send", found, err)
 	}
 }
@@ -274,7 +274,7 @@ func TestDeliverNext_NotDelivered(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			createDeliveries(t, startMerchant(t, tc.handler))
-			client := newWebhookClient()
+			client := testClient()
 			client.Timeout = 200 * time.Millisecond // the real one would make this test slow
 
 			found, err := deliverNext(t.Context(), testPool, client)
@@ -300,14 +300,14 @@ func TestDeliverNext_MarkFails(t *testing.T) {
 		injectFault(t,
 			"ALTER TABLE deliveries ADD CONSTRAINT test_block_mark CHECK (status <> 'delivered')",
 			"ALTER TABLE deliveries DROP CONSTRAINT test_block_mark")
-		if found, err := deliverNext(t.Context(), testPool, newWebhookClient()); found || err == nil {
+		if found, err := deliverNext(t.Context(), testPool, testClient()); found || err == nil {
 			t.Errorf("deliverNext = %t, %v, want false and an error", found, err)
 		}
 		checkDeliveryStatus(t, "processing")
 	})
 
 	expireLeases(t)
-	if _, err := deliverNext(t.Context(), testPool, newWebhookClient()); err != nil {
+	if _, err := deliverNext(t.Context(), testPool, testClient()); err != nil {
 		t.Errorf("deliverNext after the repair: %v", err)
 	}
 	checkDeliveryStatus(t, "delivered")
@@ -325,7 +325,7 @@ func TestDeliverNext_ScheduleFails(t *testing.T) {
 		injectFault(t,
 			"ALTER TABLE deliveries ADD CONSTRAINT test_block_retry CHECK (status <> 'pending') NOT VALID",
 			"ALTER TABLE deliveries DROP CONSTRAINT test_block_retry")
-		if found, err := deliverNext(t.Context(), testPool, newWebhookClient()); found || err == nil {
+		if found, err := deliverNext(t.Context(), testPool, testClient()); found || err == nil {
 			t.Errorf("deliverNext = %t, %v, want false and an error", found, err)
 		}
 	})
@@ -366,7 +366,7 @@ func TestDeliverNext_SpreadsRetries(t *testing.T) {
 	exec(t, "UPDATE deliveries SET attempts = 2")
 
 	for range urls {
-		deliverNext(t.Context(), testPool, newWebhookClient())
+		deliverNext(t.Context(), testPool, testClient())
 	}
 
 	shortest := queryInt(t, "SELECT ceil(extract(epoch FROM min(next_attempt_at) - now()))::int FROM deliveries")
@@ -385,11 +385,11 @@ func TestDeliverNext_GivesUp(t *testing.T) {
 	createDeliveries(t, startMerchant(t, answer500))
 	exec(t, "UPDATE deliveries SET attempts = 21")
 
-	deliverNext(t.Context(), testPool, newWebhookClient())
+	deliverNext(t.Context(), testPool, testClient())
 	checkDeliveryStatus(t, "pending")
 
 	makeDue(t)
-	deliverNext(t.Context(), testPool, newWebhookClient())
+	deliverNext(t.Context(), testPool, testClient())
 	checkDeliveryStatus(t, "failed")
 
 	makeDue(t)
@@ -414,7 +414,7 @@ func TestDeliverNext_RejectedMessageStepsAside(t *testing.T) {
 	}
 
 	for range 2 {
-		deliverNext(t.Context(), testPool, newWebhookClient())
+		deliverNext(t.Context(), testPool, testClient())
 	}
 
 	checkDeliveryStatus(t, "pending")
@@ -447,7 +447,7 @@ func TestDeliverNext_LosesRace(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		found, err := deliverNext(t.Context(), testPool, newWebhookClient())
+		found, err := deliverNext(t.Context(), testPool, testClient())
 		done <- result{found, err}
 	}()
 	waitFor(t, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
@@ -461,13 +461,6 @@ func TestDeliverNext_LosesRace(t *testing.T) {
 	}
 	if n := queryInt(t, "SELECT count(*) FROM deliveries WHERE status = 'processing'"); n != 1 {
 		t.Errorf("%d deliveries are being sent to Bob, want 1", n)
-	}
-}
-
-// TestWebhookClient_GivesUpBeforeLeaseEnds: a Timeout of 0 would mean waiting forever.
-func TestWebhookClient_GivesUpBeforeLeaseEnds(t *testing.T) {
-	if timeout := newWebhookClient().Timeout; timeout <= 0 || timeout >= leaseDuration {
-		t.Errorf("client timeout = %v, want more than 0 and less than the lease of %v", timeout, leaseDuration)
 	}
 }
 
@@ -487,7 +480,7 @@ func TestRunWorkers_SlowMerchant(t *testing.T) {
 	seed(t, alice.ID, 100)
 	relayOne(t, true)
 
-	startLoop(t, runWorkers)
+	startLoop(t, runTestWorkers)
 	// Runs before startLoop's cleanup and closing Bob's server, which both wait for his answers.
 	t.Cleanup(func() { close(bobAnswers) })
 

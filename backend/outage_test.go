@@ -20,7 +20,7 @@ func payAliceDuringOutage(t *testing.T, payments int, pauseAfterEach time.Durati
 	addEndpoint(t, alice, m.url)
 	seed(t, bob.ID, int64(payments))
 	startLoop(t, runRelay)
-	startLoop(t, runWorkers)
+	startLoop(t, runTestWorkers)
 
 	m.down.Store(true)
 	for range payments {

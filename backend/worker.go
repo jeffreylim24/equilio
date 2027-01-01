@@ -32,12 +32,11 @@ const (
 	longestWait = 6 * time.Hour
 )
 
-// runWorkers sends deliveries, up to workerCount at a time, until ctx is canceled.
+// runWorkers sends deliveries with client, up to workerCount at a time, until ctx is canceled.
 //
 // It can be stopped at any moment, even by a crash: the lease on an unfinished delivery runs out,
 // and another worker sends it again. So a merchant can get the same event more than once.
-func runWorkers(ctx context.Context, pool *pgxpool.Pool) {
-	client := newWebhookClient()
+func runWorkers(ctx context.Context, pool *pgxpool.Pool, client *http.Client) {
 	var wg sync.WaitGroup
 	for range workerCount {
 		wg.Go(func() {
@@ -47,16 +46,6 @@ func runWorkers(ctx context.Context, pool *pgxpool.Pool) {
 		})
 	}
 	wg.Wait()
-}
-
-// newWebhookClient returns the HTTP client for calling merchants' servers.
-func newWebhookClient() *http.Client {
-	return &http.Client{
-		Timeout: sendTimeout,
-		// Don't follow redirects: Go would turn most redirected POSTs into a GET without the
-		// body, and a 200 to that would look like a delivery.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
 }
 
 // deliverNext claims the next delivery that is due, sends it, and records the result. It returns
