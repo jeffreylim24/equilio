@@ -391,6 +391,13 @@ func TestTestMoney_Refused(t *testing.T) {
 		checkLedgerClean(t)
 	})
 
+	t.Run("exactly the minimum", func(t *testing.T) {
+		checkStatus(t, postTest("Alice", "/test/deposits", "min-in", alice.ID, 1), http.StatusCreated)
+		checkStatus(t, postTest("Alice", "/test/withdrawals", "min-out", alice.ID, 1), http.StatusCreated)
+		checkBalances(t, map[int64]int64{fundingID: -1000, alice.ID: 500})
+		checkLedgerClean(t)
+	})
+
 	t.Run("exactly the maximum", func(t *testing.T) {
 		checkStatus(t, postTest("Alice", "/test/deposits", "max-in", alice.ID, 1_000_000), http.StatusCreated)
 		checkStatus(t, postTest("Alice", "/test/withdrawals", "max-out", alice.ID, 1_000_000), http.StatusCreated)
