@@ -148,7 +148,9 @@ You can send *to* any merchant's account, but only *from* your own.
 Names can be up to 200 characters. Amounts are integer cents (SGD).
 
 The two `/test` endpoints stand in for a bank: a deposit brings simulated money into one of your accounts,
-and a withdrawal takes it out again. One deposit or withdrawal can be at most 1,000,000 cents.
+and a withdrawal takes it out again. One deposit or withdrawal can be at most 1,000,000 cents
+(10,000 SGD). All deposits come from one funding account, whose balance has to fit in 64 bits, so without a
+maximum a single huge deposit could block deposits for everyone.
 
 ### Try it
 
