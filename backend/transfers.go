@@ -13,7 +13,12 @@ import (
 // well under the size Postgres can index (about 2,700 bytes).
 const maxIdempotencyKeyBytes = 255
 
-// maxTestAmount is the most one simulated deposit or withdrawal can move, in cents.
+// maxTestAmount is the most one simulated deposit or withdrawal can move, in cents (10,000 SGD).
+//
+// The funding account's balance is minus the sum of all merchants' money, so it is the first to
+// reach the limit of a BIGINT, about 9.2 * 10^18. Without a maximum, one huge deposit could use up
+// that room and block deposits for everyone. With this one it takes over 9 trillion deposits. The
+// exact figure is a choice: plenty for trying things out.
 const maxTestAmount = 1_000_000
 
 // transferRequest is the validated input of POST /transfers.
