@@ -506,6 +506,18 @@ func TestDeliverNext_RecordsAttempt(t *testing.T) {
 	}
 }
 
+// TestDeliverNext_RecordsUnusableURL has a URL that no request can be made for, so nobody answered.
+// Registering refuses such a URL, so the test adds it directly.
+func TestDeliverNext_RecordsUnusableURL(t *testing.T) {
+	createDeliveries(t, "http://127.0.0.1/\x7f")
+
+	if found, err := deliverNext(t.Context(), testPool, testClient()); !found || err == nil {
+		t.Errorf("deliverNext = %t, %v, want true and an error", found, err)
+	}
+
+	checkAttempts(t, "1 null connection failed")
+}
+
 // TestDeliverNext_ClaimFails breaks the database before anything is sent. The worker must report that
 // it found nothing, or it would try again without a pause for as long as the database is down.
 func TestDeliverNext_ClaimFails(t *testing.T) {
