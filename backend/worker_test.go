@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -448,6 +450,61 @@ func TestDeliverNext_ScheduleFails(t *testing.T) {
 
 // answer500 is a merchant whose server always fails.
 func answer500(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
+
+// TestDeliverNext_ErrorHidesURL fails deliveries to a URL with a secret in its path and one in its
+// query, as some platforms give out. The error is logged, so it must say what went wrong without
+// either.
+func TestDeliverNext_ErrorHidesURL(t *testing.T) {
+	dropped := startMerchant(t, func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+	silent := startMerchant(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body) // the server only notices the client giving up once this is read
+		<-r.Context().Done()
+	})
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close() // nothing listens there any more
+	badRedirect := startMerchant(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/path-secret%zz?key=query-secret")
+		w.WriteHeader(http.StatusFound)
+	})
+	hurried := testClient()
+	hurried.Timeout = 200 * time.Millisecond // the real one would make this test slow
+
+	cases := []struct {
+		name   string
+		url    string
+		client *http.Client
+		want   string
+		wantIs error // nil if the cause has no value to match
+	}{
+		{"connection dropped", dropped, testClient(), "EOF", io.EOF},
+		{"connection refused", closed.URL, testClient(), "connection refused", syscall.ECONNREFUSED},
+		{"no answer in time", silent, hurried, "Client.Timeout exceeded", context.DeadlineExceeded},
+		{"private address", dropped, newWebhookClient(false), "address is not public", errPrivateAddress},
+		{"URL that can't be parsed", dropped + "/\x7f", testClient(), "invalid control character", nil},
+		{"redirect that can't be parsed", badRedirect, testClient(), "redirect that can't be parsed", nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			createDeliveries(t, tc.url+"/path-secret?key=query-secret")
+
+			_, err := deliverNext(t.Context(), testPool, tc.client)
+
+			if err == nil {
+				t.Fatal("deliverNext succeeded, want an error")
+			}
+			if msg := err.Error(); strings.Contains(msg, "path-secret") || strings.Contains(msg, "query-secret") {
+				t.Errorf("error shows the URL's secrets: %s", msg)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want it to say %q", err, tc.want)
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Errorf("error = %v, want it to wrap %v", err, tc.wantIs)
+			}
+		})
+	}
+}
 
 func TestRetryWait(t *testing.T) {
 	want := map[int32]time.Duration{

@@ -9,6 +9,8 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -124,18 +126,33 @@ func sendWebhook(ctx context.Context, client *http.Client, delivery db.ClaimNext
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, delivery.Url, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return fmt.Errorf("build request: %w", withoutURL(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Equilio-Signature", signatureHeader(delivery.Secret, time.Now(), body))
 
 	res, err := client.Do(req)
 	if err != nil {
-		return err // already names the method and URL
+		return withoutURL(err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		return fmt.Errorf("merchant answered %s", res.Status)
 	}
 	return nil
+}
+
+// withoutURL returns the cause inside a *url.Error, whose own text has the whole URL. A webhook
+// URL's path or query can hold the merchant's secret, which must stay out of our logs.
+func withoutURL(err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	// Go puts the merchant's raw Location header in this text, and it may repeat the URL. The error
+	// has no type or value to match, only the text.
+	if strings.HasPrefix(urlErr.Err.Error(), "failed to parse Location header") {
+		return errors.New("merchant answered with a redirect that can't be parsed")
+	}
+	return urlErr.Err
 }
