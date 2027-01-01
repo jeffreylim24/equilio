@@ -114,6 +114,13 @@ UPDATE deliveries
 SET status = 'canceled', lease_id = NULL, locked_until = NULL
 WHERE webhook_endpoint_id = @webhook_endpoint_id AND status IN ('pending', 'processing');
 
+-- Makes a delivery due now. attempts stays, so one that had failed for good gets a single try more.
+-- Changes nothing (0 rows) if the delivery is being sent, or has reached its end some other way.
+-- name: ResendDelivery :execrows
+UPDATE deliveries
+SET status = 'pending', next_attempt_at = now()
+WHERE id = @id AND status IN ('failed', 'pending');
+
 -- name: CreateDeliveryAttempt :exec
 INSERT INTO delivery_attempts (delivery_id, attempt, http_status, error)
 VALUES (@delivery_id, @attempt, @http_status, @error);

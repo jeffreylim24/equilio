@@ -376,6 +376,22 @@ func (q *Queries) MarkFailed(ctx context.Context, arg MarkFailedParams) (int64, 
 	return result.RowsAffected(), nil
 }
 
+const resendDelivery = `-- name: ResendDelivery :execrows
+UPDATE deliveries
+SET status = 'pending', next_attempt_at = now()
+WHERE id = $1 AND status IN ('failed', 'pending')
+`
+
+// Makes a delivery due now. attempts stays, so one that had failed for good gets a single try more.
+// Changes nothing (0 rows) if the delivery is being sent, or has reached its end some other way.
+func (q *Queries) ResendDelivery(ctx context.Context, id int64) (int64, error) {
+	result, err := q.db.Exec(ctx, resendDelivery, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const scheduleRetry = `-- name: ScheduleRetry :execrows
 UPDATE deliveries
 SET status = 'pending', next_attempt_at = now() + make_interval(secs => $1::float8)

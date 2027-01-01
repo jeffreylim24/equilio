@@ -23,3 +23,11 @@ WHERE id = @id;
 UPDATE webhook_endpoints
 SET disabled_at = now()
 WHERE id = @id AND disabled_at IS NULL;
+
+-- FOR SHARE keeps the URL from being switched off, and workers from claiming its deliveries, until
+-- the transaction ends. If the URL is being switched off already, this waits, and then returns the
+-- new disabled_at.
+-- name: LockWebhookEndpoint :one
+SELECT disabled_at FROM webhook_endpoints
+WHERE id = @id
+FOR SHARE;
