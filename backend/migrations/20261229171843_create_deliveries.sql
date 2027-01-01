@@ -18,9 +18,9 @@ CREATE TABLE deliveries (
 -- At most one delivery is being sent to an endpoint, so a slow one holds up one worker and not all.
 CREATE UNIQUE INDEX one_send_per_endpoint ON deliveries (webhook_endpoint_id) WHERE status = 'processing';
 
--- Lists only the deliveries that a worker may still have to send. Without it, finding the next one
--- means reading past every delivery ever finished.
-CREATE INDEX deliveries_unfinished ON deliveries (id) WHERE status IN ('pending', 'processing');
+-- Lists, for each URL, only the deliveries that a worker may still have to send. Without it, finding
+-- the next one means reading past every delivery ever finished.
+CREATE INDEX deliveries_unfinished ON deliveries (webhook_endpoint_id, id) WHERE status IN ('pending', 'processing');
 
 -- +goose Down
 DROP TABLE deliveries;

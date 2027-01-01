@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jeffreylim24/equilio/backend/db"
 )
@@ -61,10 +60,6 @@ func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client) (
 	delivery, err := q.ClaimNextDelivery(ctx, leaseDuration.Seconds())
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
-	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.ConstraintName == "one_send_per_endpoint" {
-		return true, nil // another worker got to this endpoint first, so look again at once
 	}
 	if err != nil {
 		return false, fmt.Errorf("claim next delivery: %w", err)
