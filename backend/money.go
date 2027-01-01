@@ -141,15 +141,6 @@ func transferBetween(ctx context.Context, q *db.Queries, merchantID, fromID, toI
 	return moveMoney(ctx, q, opTransfer, fromID, toID, amount)
 }
 
-// checkTestAccount refuses, with a *clientError, to move simulated money in or out of an account
-// that the merchant doesn't own. The funding account has no owner, so it is always refused.
-func checkTestAccount(account db.Account, merchantID int64) error {
-	if !isOwnedBy(account, merchantID) {
-		return &clientError{status: http.StatusForbidden, msg: "account belongs to another merchant"}
-	}
-	return nil
-}
-
 // deposit brings amount cents into the system: a transfer from the funding account to
 // accountID, which the merchant must own. It has no balance check, because the funding account
 // may go negative. It refuses with a *clientError or an *accountNotFoundError.
@@ -165,7 +156,7 @@ func deposit(ctx context.Context, q *db.Queries, merchantID, accountID, amount i
 	if err != nil {
 		return db.Transfer{}, err
 	}
-	if err := checkTestAccount(account, merchantID); err != nil {
+	if err := checkOwner(account, merchantID); err != nil {
 		return db.Transfer{}, err
 	}
 	return moveMoney(ctx, q, opDeposit, fundingID, accountID, amount)
@@ -186,7 +177,7 @@ func withdraw(ctx context.Context, q *db.Queries, merchantID, accountID, amount 
 		return db.Transfer{}, err
 	}
 	// Before the balance check, so a 409 can't be used to probe someone else's balance.
-	if err := checkTestAccount(account, merchantID); err != nil {
+	if err := checkOwner(account, merchantID); err != nil {
 		return db.Transfer{}, err
 	}
 	if amount > account.Balance {

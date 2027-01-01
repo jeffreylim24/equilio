@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -76,6 +78,66 @@ func sendFailure(w http.ResponseWriter, label string, err error) {
 type list[T any] struct {
 	Data    []T   `json:"data"`
 	HasMore *bool `json:"has_more,omitempty"` // left out by the lists that aren't paged
+}
+
+// page is which part of a list a request asks for: at most limit rows, all with an ID below before.
+type page struct {
+	limit  int32
+	before int64
+}
+
+const (
+	defaultPageSize = 50  // a screen or two of history, when the caller doesn't say
+	maxPageSize     = 100 // keeps one request from making the database and the answer do unbounded work
+)
+
+// parsePage reads the limit and before query parameters. Without before, the page starts at the
+// newest row. A parameter that is present but empty is refused: taking an empty before as absent
+// would hand the newest page again to a client that lost its cursor, which could loop forever.
+// Its errors are all *clientError.
+func parsePage(r *http.Request) (page, error) {
+	p := page{limit: defaultPageSize, before: math.MaxInt64}
+	query := r.URL.Query()
+	if query.Has("limit") {
+		limit, ok := parsePositive(query.Get("limit"))
+		if !ok || limit > maxPageSize {
+			return page{}, badRequest(fmt.Sprintf("limit must be from 1 to %d", maxPageSize))
+		}
+		p.limit = int32(limit)
+	}
+	if query.Has("before") {
+		before, ok := parsePositive(query.Get("before"))
+		if !ok {
+			return page{}, badRequest("before must be a positive integer")
+		}
+		p.before = before
+	}
+	return p, nil
+}
+
+// newPagedList builds one page from rows, which the query fetched limit + 1 of: a row over the
+// limit only says that there is more, and is left out.
+func newPagedList[T any](rows []T, limit int32) list[T] {
+	hasMore := len(rows) > int(limit)
+	if hasMore {
+		rows = rows[:limit]
+	}
+	return list[T]{Data: rows, HasMore: &hasMore}
+}
+
+// parsePositive reads a whole number above 0, and reports whether s was one.
+func parsePositive(s string) (int64, bool) {
+	n, err := strconv.ParseInt(s, 10, 64)
+	return n, err == nil && n > 0
+}
+
+// parsePathID reads the {id} of the path. Its error is a *clientError.
+func parsePathID(r *http.Request) (int64, error) {
+	id, ok := parsePositive(r.PathValue("id"))
+	if !ok {
+		return 0, badRequest("invalid ID")
+	}
+	return id, nil
 }
 
 // decodeBody reads the JSON body into v.

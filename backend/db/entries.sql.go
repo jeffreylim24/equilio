@@ -7,6 +7,8 @@ package db
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const createEntry = `-- name: CreateEntry :one
@@ -32,4 +34,95 @@ func (q *Queries) CreateEntry(ctx context.Context, arg CreateEntryParams) (Entry
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const listEntriesByAccount = `-- name: ListEntriesByAccount :many
+SELECT
+  e.id,
+  e.transfer_id,
+  t.type,
+  e.amount,
+  (CASE WHEN t.from_account_id = e.account_id THEN t.to_account_id ELSE t.from_account_id END)::bigint AS other_account_id,
+  e.created_at
+FROM entries e
+JOIN transfers t ON t.id = e.transfer_id
+WHERE e.account_id = $1 AND e.id < $2
+ORDER BY e.id DESC
+LIMIT $3
+`
+
+type ListEntriesByAccountParams struct {
+	AccountID int64 `json:"account_id"`
+	Before    int64 `json:"before"`
+	MaxRows   int32 `json:"max_rows"`
+}
+
+type ListEntriesByAccountRow struct {
+	ID             int64              `json:"id"`
+	TransferID     int64              `json:"transfer_id"`
+	Type           string             `json:"type"`
+	Amount         int64              `json:"amount"`
+	OtherAccountID int64              `json:"other_account_id"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
+// Newest first. An ID is never reused and an account's entries get theirs one at a time, under its
+// row lock, so paging by ID neither skips nor repeats one.
+func (q *Queries) ListEntriesByAccount(ctx context.Context, arg ListEntriesByAccountParams) ([]ListEntriesByAccountRow, error) {
+	rows, err := q.db.Query(ctx, listEntriesByAccount, arg.AccountID, arg.Before, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListEntriesByAccountRow{}
+	for rows.Next() {
+		var i ListEntriesByAccountRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TransferID,
+			&i.Type,
+			&i.Amount,
+			&i.OtherAccountID,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listEntriesByTransfer = `-- name: ListEntriesByTransfer :many
+SELECT account_id, amount FROM entries
+WHERE transfer_id = $1
+ORDER BY amount
+`
+
+type ListEntriesByTransferRow struct {
+	AccountID int64 `json:"account_id"`
+	Amount    int64 `json:"amount"`
+}
+
+// The sending side first: its amount is the negative one.
+func (q *Queries) ListEntriesByTransfer(ctx context.Context, transferID int64) ([]ListEntriesByTransferRow, error) {
+	rows, err := q.db.Query(ctx, listEntriesByTransfer, transferID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListEntriesByTransferRow{}
+	for rows.Next() {
+		var i ListEntriesByTransferRow
+		if err := rows.Scan(&i.AccountID, &i.Amount); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

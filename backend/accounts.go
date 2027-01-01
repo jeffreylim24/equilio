@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jeffreylim24/equilio/backend/db"
@@ -97,6 +96,22 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request, merc
 	sendJSON(w, http.StatusOK, list[db.Account]{Data: accounts})
 }
 
+// findOwnAccount reads an account for the merchant that owns it. An unknown account, or one that
+// isn't theirs, is a *clientError. The funding account has no owner, so it is nobody's to read.
+func findOwnAccount(ctx context.Context, q *db.Queries, accountID, merchantID int64) (db.Account, error) {
+	account, err := q.GetAccountByID(ctx, accountID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return db.Account{}, &clientError{status: http.StatusNotFound, msg: fmt.Sprintf("account %d not found", accountID)}
+	}
+	if err != nil {
+		return db.Account{}, fmt.Errorf("get account: %w", err)
+	}
+	if err := checkOwner(account, merchantID); err != nil {
+		return db.Account{}, err
+	}
+	return account, nil
+}
+
 // handleGetAccountByID handles GET /accounts/{id}. It returns 200 with the
 // account to the merchant that owns it.
 //
@@ -106,25 +121,55 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request, merc
 //   - 403: account belongs to another merchant
 //   - 404: unknown account
 func (s *Server) handleGetAccountByID(w http.ResponseWriter, r *http.Request, merchantID int64) {
-	accountID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || accountID <= 0 {
-		sendError(w, http.StatusBadRequest, "invalid ID")
-		return
-	}
-
-	account, err := s.queries.GetAccountByID(r.Context(), accountID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		sendError(w, http.StatusNotFound, fmt.Sprintf("account %d not found", accountID))
-		return
-	}
+	accountID, err := parsePathID(r)
 	if err != nil {
-		sendInternalError(w, "get account by ID", err)
+		sendFailure(w, "get account", err)
 		return
 	}
-	if !isOwnedBy(account, merchantID) {
-		sendError(w, http.StatusForbidden, "account belongs to another merchant")
+	account, err := findOwnAccount(r.Context(), s.queries, accountID, merchantID)
+	if err != nil {
+		sendFailure(w, "get account", err)
 		return
 	}
 
 	sendJSON(w, http.StatusOK, account)
+}
+
+// handleListEntries handles GET /accounts/{id}/entries. It returns 200 with
+// {"data": [...], "has_more": bool}: the account's ledger entries, newest first, each with the
+// type of its transfer and the account on the other side. ?limit= sets the page size, and
+// ?before= takes an entry ID and returns only older entries.
+//
+// Errors:
+//   - 400: id is not a positive integer, limit is not from 1 to 100, or before is not a positive integer
+//   - 401: missing or invalid API key
+//   - 403: account belongs to another merchant
+//   - 404: unknown account
+func (s *Server) handleListEntries(w http.ResponseWriter, r *http.Request, merchantID int64) {
+	accountID, err := parsePathID(r)
+	if err != nil {
+		sendFailure(w, "list entries", err)
+		return
+	}
+	requested, err := parsePage(r)
+	if err != nil {
+		sendFailure(w, "list entries", err)
+		return
+	}
+	if _, err := findOwnAccount(r.Context(), s.queries, accountID, merchantID); err != nil {
+		sendFailure(w, "list entries", err)
+		return
+	}
+
+	entries, err := s.queries.ListEntriesByAccount(r.Context(), db.ListEntriesByAccountParams{
+		AccountID: accountID,
+		Before:    requested.before,
+		MaxRows:   requested.limit + 1, // see newPagedList
+	})
+	if err != nil {
+		sendInternalError(w, "list entries", err)
+		return
+	}
+
+	sendJSON(w, http.StatusOK, newPagedList(entries, requested.limit))
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -359,4 +360,183 @@ func TestCreateAccount_CommitFails(t *testing.T) {
 	}
 	checkBalances(t, map[int64]int64{fundingID: 0})
 	checkLedgerClean(t)
+}
+
+// historyEntry is one entry of GET /accounts/{id}/entries, with the keys written out by hand.
+type historyEntry struct {
+	ID             int64     `json:"id"`
+	TransferID     int64     `json:"transfer_id"`
+	Type           string    `json:"type"`
+	Amount         int64     `json:"amount"`
+	OtherAccountID int64     `json:"other_account_id"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// history is one page of an account's history.
+type history struct {
+	Data    []historyEntry `json:"data"`
+	HasMore bool           `json:"has_more"`
+}
+
+// getEntries sends GET /accounts/{id}/entries with query, such as "?limit=2". caller is the
+// merchant's name, as given to createAccount.
+func getEntries(caller string, accountID int64, query string) *httptest.ResponseRecorder {
+	return send(request{
+		method: http.MethodGet,
+		path:   fmt.Sprintf("/accounts/%d/entries%s", accountID, query),
+		apiKey: caller + "-key",
+	})
+}
+
+// readHistory reads one page of an account's history, which must succeed.
+func readHistory(t *testing.T, caller string, accountID int64, query string) history {
+	t.Helper()
+	rec := getEntries(caller, accountID, query)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	return decode[history](t, rec)
+}
+
+// checkEntries compares a page's entries with want. Creation times can't be written by hand, so
+// they only have to be recent.
+func checkEntries(t *testing.T, got history, want ...historyEntry) {
+	t.Helper()
+	for i := range got.Data {
+		if age := time.Since(got.Data[i].CreatedAt); age < -time.Minute || age > time.Minute {
+			t.Errorf("entry %d: created_at = %v, want about now", got.Data[i].ID, got.Data[i].CreatedAt)
+		}
+		got.Data[i].CreatedAt = time.Time{}
+	}
+	if !slices.Equal(got.Data, want) {
+		t.Errorf("entries = %+v, want %+v", got.Data, want)
+	}
+}
+
+// TestListEntries checks both sides of every kind of movement: the type, the sign and who was on
+// the other side. Newest comes first.
+func TestListEntries(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 500)
+	checkStatus(t, postTransfer("Alice", alice.ID, bob.ID, 200), http.StatusCreated)
+	checkStatus(t, postTest("Alice", "/test/withdrawals", "w", alice.ID, 100), http.StatusCreated)
+
+	// Each movement wrote two entries, so one account's IDs have gaps.
+	checkEntries(t, readHistory(t, "Alice", alice.ID, ""),
+		historyEntry{ID: 5, TransferID: 3, Type: "withdrawal", Amount: -100, OtherAccountID: fundingID},
+		historyEntry{ID: 3, TransferID: 2, Type: "transfer", Amount: -200, OtherAccountID: bob.ID},
+		historyEntry{ID: 2, TransferID: 1, Type: "deposit", Amount: 500, OtherAccountID: fundingID},
+	)
+	checkEntries(t, readHistory(t, "Bob", bob.ID, ""),
+		historyEntry{ID: 4, TransferID: 2, Type: "transfer", Amount: 200, OtherAccountID: alice.ID},
+	)
+}
+
+// TestListEntries_Pages walks five deposits two at a time. A deposit made between two pages must
+// not shift what the next ones hold.
+func TestListEntries_Pages(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	for range 5 {
+		seed(t, alice.ID, 10)
+	}
+	// The funding account's entries are the odd IDs.
+	deposit := func(id, transferID int64) historyEntry {
+		return historyEntry{ID: id, TransferID: transferID, Type: "deposit", Amount: 10, OtherAccountID: fundingID}
+	}
+	checkPage := func(query string, hasMore bool, want ...historyEntry) {
+		t.Helper()
+		got := readHistory(t, "Alice", alice.ID, query)
+		if got.HasMore != hasMore {
+			t.Errorf("%s: has_more = %t, want %t", query, got.HasMore, hasMore)
+		}
+		checkEntries(t, got, want...)
+	}
+
+	checkPage("?limit=2", true, deposit(10, 5), deposit(8, 4))
+	seed(t, alice.ID, 10)
+	checkPage("?limit=2&before=8", true, deposit(6, 3), deposit(4, 2))
+	checkPage("?limit=2&before=4", false, deposit(2, 1))
+	// A page that holds exactly what is left has nothing after it.
+	checkPage("?limit=2&before=6", false, deposit(4, 2), deposit(2, 1))
+}
+
+// TestListEntries_DefaultLimit has one entry more than a page holds when no limit is given.
+func TestListEntries_DefaultLimit(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	for range 51 {
+		seed(t, alice.ID, 1)
+	}
+
+	got := readHistory(t, "Alice", alice.ID, "")
+
+	if len(got.Data) != 50 || !got.HasMore {
+		t.Errorf("got %d entries, has_more = %t, want 50 and true", len(got.Data), got.HasMore)
+	}
+}
+
+// TestListEntries_Empty checks that no entries is an empty array, not null, with has_more sent.
+func TestListEntries_Empty(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+
+	rec := getEntries("Alice", alice.ID, "")
+
+	checkStatus(t, rec, http.StatusOK)
+	if got, want := strings.TrimSpace(rec.Body.String()), `{"data":[],"has_more":false}`; got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+}
+
+// TestListEntries_BadPage checks that the endpoint refuses a bad page rather than ignoring it.
+func TestListEntries_BadPage(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+
+	for query, want := range map[string]string{
+		"?limit=101": "limit must be from 1 to 100",
+		"?before=0":  "before must be a positive integer",
+	} {
+		rec := getEntries("Alice", alice.ID, query)
+
+		checkStatus(t, rec, http.StatusBadRequest)
+		if got := errorMessage(t, rec); got != want {
+			t.Errorf("%s: error = %q, want %q", query, got, want)
+		}
+	}
+}
+
+// TestHistory_OnlyOwner checks that an account's history is shown to its owner and nobody else.
+func TestHistory_OnlyOwner(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	createAccount(t, "Bob")
+	seed(t, alice.ID, 100)
+
+	for _, tc := range []struct {
+		name, path, apiKey string
+		wantStatus         int
+		wantError          string
+	}{
+		{"another merchant", fmt.Sprintf("/accounts/%d/entries", alice.ID), "Bob-key",
+			http.StatusForbidden, "account belongs to another merchant"},
+		{"funding account", fmt.Sprintf("/accounts/%d/entries", fundingID), "Bob-key",
+			http.StatusForbidden, "account belongs to another merchant"},
+		{"unknown account", "/accounts/999/entries", "Bob-key", http.StatusNotFound, "account 999 not found"},
+		{"bad ID", "/accounts/abc/entries", "Bob-key", http.StatusBadRequest, "invalid ID"},
+		{"no key", fmt.Sprintf("/accounts/%d/entries", alice.ID), "",
+			http.StatusUnauthorized, "missing or invalid API key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := send(request{method: http.MethodGet, path: tc.path, apiKey: tc.apiKey})
+
+			checkStatus(t, rec, tc.wantStatus)
+			if got := errorMessage(t, rec); got != tc.wantError {
+				t.Errorf("error = %q, want %q", got, tc.wantError)
+			}
+		})
+	}
 }

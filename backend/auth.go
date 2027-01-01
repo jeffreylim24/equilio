@@ -51,3 +51,12 @@ func hashAPIKey(key string) []byte {
 func isOwnedBy(account db.Account, merchantID int64) bool {
 	return account.MerchantID.Valid && account.MerchantID.Int64 == merchantID
 }
+
+// checkOwner refuses, with a *clientError, an account that the merchant doesn't own. The funding
+// account has no owner, so it is always refused.
+func checkOwner(account db.Account, merchantID int64) error {
+	if !isOwnedBy(account, merchantID) {
+		return &clientError{status: http.StatusForbidden, msg: "account belongs to another merchant"}
+	}
+	return nil
+}

@@ -40,3 +40,22 @@ func (q *Queries) CreateNewTransfer(ctx context.Context, arg CreateNewTransferPa
 	)
 	return i, err
 }
+
+const getTransferByID = `-- name: GetTransferByID :one
+SELECT id, from_account_id, to_account_id, amount, type, created_at FROM transfers
+WHERE id = $1
+`
+
+func (q *Queries) GetTransferByID(ctx context.Context, id int64) (Transfer, error) {
+	row := q.db.QueryRow(ctx, getTransferByID, id)
+	var i Transfer
+	err := row.Scan(
+		&i.ID,
+		&i.FromAccountID,
+		&i.ToAccountID,
+		&i.Amount,
+		&i.Type,
+		&i.CreatedAt,
+	)
+	return i, err
+}
