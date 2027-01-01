@@ -72,10 +72,11 @@ type Transfer struct {
 }
 
 type WebhookEndpoint struct {
-	ID         int64              `json:"id"`
-	MerchantID int64              `json:"merchant_id"`
-	Url        string             `json:"url"`
-	Secret     string             `json:"secret"`
-	CreatedAt  pgtype.Timestamptz `json:"created_at"`
-	DisabledAt pgtype.Timestamptz `json:"disabled_at"`
+	ID            int64              `json:"id"`
+	MerchantID    int64              `json:"merchant_id"`
+	Url           string             `json:"url"`
+	Secret        string             `json:"secret"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	DisabledAt    pgtype.Timestamptz `json:"disabled_at"`
+	LastAttemptAt pgtype.Timestamptz `json:"last_attempt_at"`
 }

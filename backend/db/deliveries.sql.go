@@ -24,25 +24,59 @@ func (q *Queries) CancelDeliveries(ctx context.Context, webhookEndpointID int64)
 }
 
 const claimNextDelivery = `-- name: ClaimNextDelivery :one
+WITH turn AS (
+  SELECT endpoint.id FROM webhook_endpoints AS endpoint
+  WHERE endpoint.disabled_at IS NULL
+    AND EXISTS (
+      SELECT 1 FROM deliveries AS due
+      WHERE due.webhook_endpoint_id = endpoint.id
+        AND ((due.status = 'pending' AND due.next_attempt_at <= now())
+          OR (due.status = 'processing' AND due.locked_until < now()))
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM deliveries AS sending
+      WHERE sending.webhook_endpoint_id = endpoint.id
+        AND sending.status = 'processing' AND sending.locked_until >= now()
+    )
+    -- Looks always true, but isn't when another worker took this URL after this query began.
+    -- Postgres then checks the new version of the row, while subqueries still read the old one. The
+    -- times differ, so this worker moves on to the next URL instead of trying the same one.
+    AND endpoint.last_attempt_at = (
+      SELECT seen.last_attempt_at FROM webhook_endpoints AS seen WHERE seen.id = endpoint.id
+    )
+  ORDER BY endpoint.last_attempt_at, endpoint.id
+  LIMIT 1
+  FOR NO KEY UPDATE SKIP LOCKED
+), candidate AS (
+  -- Written without joins, so that Postgres reads the URL's deliveries in the order of
+  -- deliveries_unfinished and stops at the first. With a join it can read the whole table.
+  SELECT delivery.id FROM deliveries AS delivery
+  WHERE delivery.webhook_endpoint_id = (SELECT id FROM turn)
+    AND ((delivery.status = 'processing' AND delivery.locked_until < now())
+      OR (delivery.status = 'pending' AND delivery.next_attempt_at <= now()
+        -- A send that a crash cut short comes back before anything else for its URL. Otherwise
+        -- one_send_per_endpoint would refuse every other delivery, forever.
+        AND NOT EXISTS (
+          SELECT 1 FROM deliveries AS crashed
+          WHERE crashed.webhook_endpoint_id = delivery.webhook_endpoint_id
+            AND crashed.status = 'processing'
+        )))
+  ORDER BY delivery.id
+  LIMIT 1
+  FOR UPDATE SKIP LOCKED
+), took_turn AS (
+  -- The turn is also used up if there is no candidate after all, because a worker whose lease ran
+  -- out is recording its result right now. That is rare, and the delivery isn't lost.
+  UPDATE webhook_endpoints SET last_attempt_at = now()
+  FROM turn WHERE webhook_endpoints.id = turn.id
+)
 UPDATE deliveries
 SET status = 'processing',
     attempts = attempts + 1,
     locked_until = now() + make_interval(secs => $1::float8),
     lease_id = gen_random_uuid()
 FROM events, webhook_endpoints
-WHERE deliveries.id = (
-    SELECT candidate.id FROM deliveries AS candidate
-    WHERE ((candidate.status = 'pending' AND candidate.next_attempt_at <= now())
-        OR (candidate.status = 'processing' AND candidate.locked_until < now()))
-      AND NOT EXISTS (
-        SELECT 1 FROM deliveries AS other
-        WHERE other.webhook_endpoint_id = candidate.webhook_endpoint_id
-          AND other.status = 'processing' AND other.id <> candidate.id
-      )
-    ORDER BY candidate.id
-    LIMIT 1
-    FOR UPDATE SKIP LOCKED
-  )
+WHERE deliveries.id = (SELECT id FROM candidate)
   AND events.id = deliveries.event_id
   AND webhook_endpoints.id = deliveries.webhook_endpoint_id
 RETURNING deliveries.id, deliveries.lease_id, deliveries.attempts,
@@ -61,13 +95,17 @@ type ClaimNextDeliveryRow struct {
 	Payload   []byte      `json:"payload"`
 }
 
-// Claims the oldest delivery that is due, or whose worker let its lease run out, and returns
-// everything needed to send it. The lease ID is new for each claim. The attempt is counted here
-// and not when it fails, so that one ended by a crash counts too.
+// Claims a delivery that is due, or whose worker let its lease run out, and returns everything
+// needed to send it. The lease ID is new for each claim. The attempt is counted here and not when
+// it fails, so that one ended by a crash counts too.
 //
-// Endpoints that are already being sent to are skipped, so a slow one holds up one worker and not
-// all of them. Claims at the same instant can't see each other; then the one_send_per_endpoint
-// index lets one through and fails the rest.
+// URLs take turns: of those with something to send, the one tried longest ago goes next, with its
+// oldest delivery. So a URL waits for its turn at most, and not for the whole backlog of the others.
+// With as many slow URLs as workers, that turn can still take a while to come. A URL that is already
+// being sent to is skipped, so a slow one holds up one worker and not all of them.
+//
+// The URL is locked before the delivery, the same order as when switching one off, so the two can't
+// deadlock. It also means that only one worker at a time picks from a URL.
 func (q *Queries) ClaimNextDelivery(ctx context.Context, leaseSeconds float64) (ClaimNextDeliveryRow, error) {
 	row := q.db.QueryRow(ctx, claimNextDelivery, leaseSeconds)
 	var i ClaimNextDeliveryRow

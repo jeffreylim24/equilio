@@ -30,6 +30,10 @@ Each guarantee has a test on real Postgres that fails when the protection is rem
 | No webhook is lost when the server crashes | Transactional outbox: the event is saved in the same transaction as the money. Unfinished deliveries are picked up again when their lease runs out | The real server is ended with `kill -9` five times while 200 payments come in: the merchant ends up with exactly those 200 |
 | No webhook is lost when the merchant is down | Up to 23 attempts over about 3 days, with exponential backoff and jitter | The merchant is down for 60 seconds, then fails 30% of requests: every payment arrives |
 | A slow merchant doesn't hold up the others | One send at a time per URL, and no database connection held while waiting for an answer | A merchant that never answers has more deliveries queued than there are workers: the next merchant still gets theirs |
+| Many slow URLs can't block the others | Each URL gets its turn: the one tried longest ago goes next, and a new URL starts at the back | 12 URLs that never answer, more than there are workers, have 360 deliveries queued: the next merchant gets theirs without waiting for those |
+| A URL that is switched off gets nothing new | The URL's row is locked while its deliveries are made, claimed or canceled | Switched off while the relay is making a delivery, in both orders, and while a webhook is being sent: nothing is left to send |
+| A merchant can't have more than 3 webhook URLs, however fast they ask | The merchant's row is locked while the URLs are counted and the new one is inserted | 50 requests at once with room for one more: one succeeds, 49 get `409` |
+| Webhooks can't be used to reach a private network | The IP address is checked on every connection, after the name is looked up. Redirects are not followed | A hostname that points to this machine, and a redirect to a server on it: neither server gets a request |
 | Merchants can tell our webhooks from forged ones | HMAC-SHA256 signature over the time and the body, with one secret per URL | Forged, altered and old messages are refused by a merchant that checks them independently |
 
 Webhooks are delivered **at least once**, not exactly once: if a merchant's answer is lost, there is no
@@ -102,6 +106,11 @@ goose up
 go run .
 ```
 
+`.env` sets `DEV_MODE=true`. It lets webhook URLs use `http`, any port and private addresses, so that a
+merchant's server can run on your own machine. Production must leave it out: with it, merchants could make the
+server send requests into its private network. Any value other than `true` stops the server from starting.
+If your `.env` is older than this setting, add the line yourself.
+
 ## Tests
 
 From `backend/`, with Postgres running and `.env` loaded:
@@ -137,6 +146,9 @@ Every request except sign-up needs an API key: `Authorization: Bearer <key>`. A 
 | `GET` | `/accounts/{id}` | | `200` with the account | `400` bad ID, `403` not yours, `404` not found |
 | `GET` | `/accounts/{id}/entries` | | `200` with `{"data": [...], "has_more": ...}`: the account's history, newest first | `400` bad ID or page, `403` not yours, `404` not found |
 | `GET` | `/transfers/{id}` | | `200` with the transfer and its two ledger `entries`, sending side first | `400` bad ID, `403` neither account is yours, `404` not found |
+| `POST` | `/webhook-endpoints` | `{"url": "https://..."}` | `201` with the URL's `id` and its signing `secret` | `400` [URL not accepted](#registering-a-url), `409` you already have this URL, or 3 URLs |
+| `GET` | `/webhook-endpoints` | | `200` with `{"data": [...]}`: your active URLs, lowest ID first, without their secrets | |
+| `DELETE` | `/webhook-endpoints/{id}` | | `204`: the URL is switched off, also if it already was | `400` bad ID, `403` not yours, `404` not found |
 | `POST` | `/transfers` | `{"from_account_id": 2, "to_account_id": 3, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your `from` account or sending to the funding account, `404` account not found, `409` insufficient balance, `422` key already used for a different request |
 | `POST` | `/test/deposits` | `{"account_id": 2, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your account, `404` account not found, `422` key already used for a different request |
 | `POST` | `/test/withdrawals` | `{"account_id": 2, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your account, `404` account not found, `409` insufficient balance, `422` key already used for a different request |
@@ -237,7 +249,53 @@ curl -s localhost:8080/transfers/2 -H "Authorization: Bearer $KEY"
 # {"id":2,"from_account_id":2,"to_account_id":3,"amount":300,"type":"transfer","created_at":"...","entries":[{"account_id":2,"amount":-300},{"account_id":3,"amount":300}]}
 ```
 
-Run any of the three `POST` requests that moved money again with the same key: you get the same answer, and
+To see a webhook arrive, start a small receiver in a second terminal. It prints every message and answers `204`:
+
+```sh
+python3 -c '
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Receiver(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        print(self.headers["Equilio-Signature"], body, sep="\n", flush=True)
+        self.send_response(204)
+        self.end_headers()
+HTTPServer(("127.0.0.1", 9000), Receiver).serve_forever()'
+```
+
+Back in the first terminal, register its URL and make a deposit. The `http` URL is accepted only because of
+`DEV_MODE=true`:
+
+```sh
+curl -s -X POST localhost:8080/webhook-endpoints \
+  -H "Authorization: Bearer $KEY" -d '{"url": "http://127.0.0.1:9000/webhooks"}'
+# {"id":1,"url":"http://127.0.0.1:9000/webhooks","secret":"whsec_...","created_at":"..."}
+
+curl -s -X POST localhost:8080/test/deposits \
+  -H "Authorization: Bearer $KEY" -H "Idempotency-Key: deposit-2" \
+  -d '{"account_id": 2, "amount": 500}'
+# {"id":4,"from_account_id":1,"to_account_id":2,"amount":500,"type":"deposit","created_at":"..."}
+```
+
+Within about two seconds the receiver prints:
+
+```
+t=...,v1=...
+{"id":4,"type":"deposit.created","data":{"id":4,"type":"deposit","amount":500,"created_at":"...","to_account_id":2,"from_account_id":1}}
+```
+
+Switch the URL off, and the next deposit is no longer announced:
+
+```sh
+curl -s -X DELETE localhost:8080/webhook-endpoints/1 \
+  -H "Authorization: Bearer $KEY" -w "%{http_code}\n"
+# 204
+
+curl -s localhost:8080/webhook-endpoints -H "Authorization: Bearer $KEY"
+# {"data":[]}
+```
+
+Run any of the `POST` requests that moved money again with the same key: you get the same answer, and
 no more money moves.
 
 The IDs above are those of a new database. Account 1 is the internal funding account, which stands for the
@@ -273,11 +331,29 @@ To receive them safely, a merchant should:
 
 Events can arrive out of order. After the last attempt a delivery is marked `failed` and kept.
 
+### Registering a URL
+
+Register a URL with `POST /webhook-endpoints`. The answer has the `secret` that its webhooks are signed with.
+It is shown only this once. If you lose it, switch the URL off and register it again, which gives a new secret.
+
+A merchant can have up to 3 active URLs. A URL must:
+
+- start with `https://` and use port 443
+- be at most 2,048 bytes of ASCII, without spaces (write `%20`)
+- have no username or password in it
+- not be a private IP address
+
+A hostname that points to a private address is accepted here, because where a name points can change. It is
+checked each time a webhook is sent: a private address is never connected to, and the delivery counts as failed
+and is retried.
+
+Switching a URL off with `DELETE /webhook-endpoints/{id}` cancels everything it hasn't received yet. A message
+that is being sent at that moment may still arrive. Registering the URL again doesn't bring back what was canceled.
+
 Known limits for now:
 
-- There is no API for registering a URL. Rows are added to `webhook_endpoints` by hand.
-- URLs that point into a private network are not blocked yet. That has to come before merchants can
-  register their own.
+- 10 or more URLs that don't answer can keep all 10 workers busy. Every other URL still gets its turn, but only
+  one webhook per round, and a round can take 10 seconds or more.
 - Signing secrets are stored in plain text, because signing needs the secret itself. Someone who can read
   the database could forge webhooks, but not move money.
 
@@ -289,7 +365,8 @@ equilio/
 ├── docker-compose.yml           Postgres 17 for local development and tests
 ├── docker/initdb/               creates the test database on first start
 └── backend/
-    ├── main.go                  config, DB pool; starts the server, relay and workers
+    ├── main.go                  DB pool; starts the server, relay and workers
+    ├── config.go                reads the environment
     │
     │   # API: handles requests
     ├── routes.go                every endpoint
@@ -298,6 +375,7 @@ equilio/
     ├── transfers.go             the transfer, test deposit and test withdrawal endpoints; read a transfer
     ├── merchants.go             sign-up
     ├── accounts.go              create (up to the limit), list and read accounts and their history
+    ├── endpoints.go             register, list and switch off webhook URLs
     ├── idempotency.go           claim a key, replay or save its response
     ├── money.go                 locking, moving money, saving events
     │
@@ -305,6 +383,7 @@ equilio/
     ├── loop.go                  the loop that the relay and the workers run in
     ├── relay.go                 turns each event into one delivery per URL
     ├── worker.go                claims, sends and retries deliveries
+    ├── webhookclient.go         the HTTP client for merchants' servers; refuses private addresses
     ├── signature.go             signs each webhook
     │
     ├── reconcile.go             ledger checks
@@ -327,6 +406,7 @@ equilio/
 - [x] Account history, and a transfer with its ledger entries
 - [x] Transactional outbox, relay and webhook delivery worker
 - [x] Fake merchant receiver with failure knobs, and crash tests
+- [x] Webhook URLs that merchants register themselves and that take turns; no webhooks to private addresses
 - [x] CI on every push
 - [x] Chaos run with measured results
 - [ ] Dashboard, deploy

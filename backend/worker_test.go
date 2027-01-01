@@ -8,12 +8,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jeffreylim24/equilio/backend/db"
 )
 
@@ -28,6 +31,16 @@ func createDeliveries(t *testing.T, urls ...string) {
 	}
 	seed(t, alice.ID, 500)
 	relayOne(t, true)
+}
+
+// relayDeposits deposits to each account in turn and relays each event, so that earlier ones have
+// older deliveries.
+func relayDeposits(t *testing.T, accounts ...db.Account) {
+	t.Helper()
+	for _, account := range accounts {
+		seed(t, account.ID, 100)
+		relayOne(t, true)
+	}
 }
 
 // claim claims the next delivery for 30 seconds and checks which one it got.
@@ -123,28 +136,126 @@ func TestClaimNextDelivery_SkipsLockedRow(t *testing.T) {
 	}
 }
 
-// TestClaimNextDelivery_OneAtATimePerURL gives Bob two deliveries and Alice one. While Bob's first
-// is being sent, his second must wait and Alice's must not.
+// TestClaimNextDelivery_OneAtATimePerURL gives Bob and Alice two deliveries each. While Bob's first
+// is being sent, his second must wait and Alice's must not, also once it is his turn again.
 func TestClaimNextDelivery_OneAtATimePerURL(t *testing.T) {
 	resetDB(t)
 	alice := createAccount(t, "Alice")
 	bob := createAccount(t, "Bob")
+	addEndpoint(t, bob, "bob-shop") // registered first, so his turn is first
 	addEndpoint(t, alice, "alice-shop")
-	addEndpoint(t, bob, "bob-shop")
-	seed(t, bob.ID, 100)   // delivery 1
-	seed(t, bob.ID, 100)   // delivery 2
-	seed(t, alice.ID, 100) // delivery 3
-	for range 3 {
-		relayOne(t, true)
-	}
+	relayDeposits(t, bob, bob, alice, alice) // deliveries 1 to 4
 	q := db.New(testPool)
 
 	first := claim(t, q, 1)
-	claim(t, q, 3)
+	markDelivered(t, claim(t, q, 3), 1)
+	claim(t, q, 4)
 	checkNothingToClaim(t)
 
 	markDelivered(t, first, 1)
 	claim(t, q, 2)
+}
+
+// TestClaimNextDelivery_AllAtOnce has ten workers claim at the same instant, with something due for
+// ten URLs. Each must get a different URL: not an error, and not the answer that nothing is due.
+func TestClaimNextDelivery_AllAtOnce(t *testing.T) {
+	const urls, rounds = 10, 20
+	for _, perURL := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d due per URL", perURL), func(t *testing.T) {
+			resetDB(t)
+			alice := createAccount(t, "Alice")
+			for i := range urls {
+				addEndpoint(t, alice, fmt.Sprintf("alice-%d", i))
+			}
+			relayDeposits(t, slices.Repeat([]db.Account{alice}, perURL)...)
+
+			for range rounds {
+				var errs [urls]error
+				var wg sync.WaitGroup
+				for i := range urls {
+					wg.Go(func() { _, errs[i] = db.New(testPool).ClaimNextDelivery(t.Context(), 30) })
+				}
+				wg.Wait()
+
+				if err := errors.Join(errs[:]...); err != nil {
+					t.Fatalf("claims failed: %v", err)
+				}
+				busy := queryInt(t, "SELECT count(DISTINCT webhook_endpoint_id) FROM deliveries WHERE status = 'processing'")
+				if busy != urls {
+					t.Fatalf("%d URLs are being sent to, want %d", busy, urls)
+				}
+				exec(t, "UPDATE deliveries SET status = 'pending'")
+			}
+		})
+	}
+}
+
+// TestClaimNextDelivery_TakesTurns queues three deliveries for Bob ahead of Alice's only one. Hers
+// must come right after his first.
+func TestClaimNextDelivery_TakesTurns(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	addEndpoint(t, bob, "bob-shop")
+	addEndpoint(t, alice, "alice-shop")
+	relayDeposits(t, bob, bob, bob, alice) // deliveries 1 to 4
+
+	for _, want := range []int64{1, 4, 2, 3} {
+		markDelivered(t, claim(t, db.New(testPool), want), 1)
+	}
+}
+
+// TestClaimNextDelivery_OldestFirst has Bob's first delivery back from a failed attempt, which
+// stores it after his second. It turns off index scans, which would sort the two anyway.
+func TestClaimNextDelivery_OldestFirst(t *testing.T) {
+	resetDB(t)
+	bob := createAccount(t, "Bob")
+	addEndpoint(t, bob, "bob-shop")
+	relayDeposits(t, bob, bob) // deliveries 1 and 2
+	leaseDelivery(t, 1)
+	exec(t, "UPDATE deliveries SET status = 'pending' WHERE id = 1")
+	tx, err := testPool.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(t.Context(), "SET LOCAL enable_indexscan = off"); err != nil {
+		t.Fatalf("turn off index scans: %v", err)
+	}
+
+	claim(t, db.New(tx), 1)
+}
+
+// TestClaimNextDelivery_NewURLGoesLast registers Alice's URL when Bob's has already had a turn and
+// is waiting for the next. If new URLs went first, a merchant could jump the queue again and again
+// by replacing theirs.
+func TestClaimNextDelivery_NewURLGoesLast(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	addEndpoint(t, bob, "bob-shop")
+	relayDeposits(t, bob, bob) // deliveries 1 and 2
+	q := db.New(testPool)
+	markDelivered(t, claim(t, q, 1), 1)
+
+	addEndpoint(t, alice, "alice-shop")
+	relayDeposits(t, alice) // delivery 3
+
+	claim(t, q, 2)
+	claim(t, q, 3)
+}
+
+// TestClaimNextDelivery_CrashedSendComesFirst crashes while sending Bob's second delivery, with his
+// first waiting. Claiming the first would break the rule of one send per URL, every time.
+func TestClaimNextDelivery_CrashedSendComesFirst(t *testing.T) {
+	resetDB(t)
+	bob := createAccount(t, "Bob")
+	addEndpoint(t, bob, "bob-shop")
+	relayDeposits(t, bob, bob) // deliveries 1 and 2
+	leaseDelivery(t, 2)
+	expireLeases(t)
+
+	claim(t, db.New(testPool), 2)
 }
 
 // TestLease_OldWorkerCantFinish lets a lease run out, as after a crash, and gives the delivery to
@@ -423,47 +534,6 @@ func TestDeliverNext_RejectedMessageStepsAside(t *testing.T) {
 	}
 }
 
-// TestDeliverNext_LosesRace claims Bob's second delivery while another worker is claiming his
-// first. Neither can see the other, so Postgres has to refuse one. That isn't a failure: the
-// worker must look again at once, because other merchants may be waiting.
-func TestDeliverNext_LosesRace(t *testing.T) {
-	resetDB(t)
-	bob := createAccount(t, "Bob")
-	addEndpoint(t, bob, "bob-shop")
-	for range 2 {
-		seed(t, bob.ID, 100)
-		relayOne(t, true)
-	}
-	other, err := testPool.Begin(t.Context())
-	if err != nil {
-		t.Fatalf("begin: %v", err)
-	}
-	defer other.Rollback(context.Background())
-	claim(t, db.New(other), 1)
-
-	type result struct {
-		found bool
-		err   error
-	}
-	done := make(chan result, 1)
-	go func() {
-		found, err := deliverNext(t.Context(), testPool, testClient())
-		done <- result{found, err}
-	}()
-	waitFor(t, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
-		AND wait_event_type = 'Lock' AND query LIKE '%UPDATE deliveries%'`, 1)
-	if err := other.Commit(t.Context()); err != nil {
-		t.Fatalf("commit: %v", err)
-	}
-
-	if got := <-done; !got.found || got.err != nil {
-		t.Errorf("deliverNext = %t, %v, want true and no error", got.found, got.err)
-	}
-	if n := queryInt(t, "SELECT count(*) FROM deliveries WHERE status = 'processing'"); n != 1 {
-		t.Errorf("%d deliveries are being sent to Bob, want 1", n)
-	}
-}
-
 // TestRunWorkers_SlowMerchant queues more deliveries for Bob than there are workers, all ahead of
 // Alice's, while Bob's server doesn't answer. Alice must still get hers.
 func TestRunWorkers_SlowMerchant(t *testing.T) {
@@ -483,6 +553,35 @@ func TestRunWorkers_SlowMerchant(t *testing.T) {
 	startLoop(t, runTestWorkers)
 	// Runs before startLoop's cleanup and closing Bob's server, which both wait for his answers.
 	t.Cleanup(func() { close(bobAnswers) })
+
+	waitFor(t, "SELECT count(*) FROM deliveries WHERE status = 'delivered'", 1) // Alice's
+}
+
+// TestRunWorkers_ManySlowURLs has more URLs that never answer than there are workers, each with a
+// backlog older than Alice's delivery. Hers must get through before that is cleared, which would take
+// 7 seconds (360 sends of 200 ms, 10 at a time), longer than waitFor allows. This doesn't show that
+// she keeps her speed: with all workers busy, she gets one webhook per round.
+func TestRunWorkers_ManySlowURLs(t *testing.T) {
+	resetDB(t)
+	slow := startFakeMerchant(t)
+	slow.hang.Store(true)
+	for i := range 4 {
+		account := createAccount(t, fmt.Sprintf("Slow-%d", i))
+		for j := range 3 {
+			addEndpoint(t, account, fmt.Sprintf("%s/%d/%d", slow.url, i, j))
+		}
+		relayDeposits(t, slices.Repeat([]db.Account{account}, 30)...)
+	}
+	alice := createAccount(t, "Alice")
+	healthy := startFakeMerchant(t)
+	addEndpoint(t, alice, healthy.url)
+	relayDeposits(t, alice)
+
+	startLoop(t, func(ctx context.Context, pool *pgxpool.Pool) {
+		client := testClient()
+		client.Timeout = 200 * time.Millisecond // the real one would make this test slow
+		runWorkers(ctx, pool, client)
+	})
 
 	waitFor(t, "SELECT count(*) FROM deliveries WHERE status = 'delivered'", 1) // Alice's
 }
