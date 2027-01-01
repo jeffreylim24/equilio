@@ -273,7 +273,7 @@ func TestLease_OldWorkerCantFinish(t *testing.T) {
 	markDelivered(t, oldClaim, 0)
 	for _, attempts := range []int32{1, maxAttempts} { // one schedules a retry, the other gives up
 		oldClaim.Attempts = attempts
-		rows, err := recordResult(t.Context(), q, oldClaim, errors.New("merchant failed"))
+		rows, err := recordResult(t.Context(), testPool, oldClaim, http.StatusInternalServerError, errors.New("merchant failed"))
 		if rows != 0 || err != nil {
 			t.Errorf("old worker's failure on attempt %d changed %d rows (error %v), want 0", attempts, rows, err)
 		}
@@ -285,6 +285,58 @@ func TestLease_OldWorkerCantFinish(t *testing.T) {
 		t.Errorf("attempts = %d, want 2: the one that crashed counts too", newClaim.Attempts)
 	}
 	markDelivered(t, newClaim, 1)
+}
+
+// TestRecordResult_OldWorkerWritesNoAttempt has a worker answer after its lease ran out and another
+// claimed the delivery. Only the second one's attempt counts, so only that one may be kept.
+func TestRecordResult_OldWorkerWritesNoAttempt(t *testing.T) {
+	createDeliveries(t, "alice-shop")
+	q := db.New(testPool)
+	oldClaim := claim(t, q, 1)
+	expireLeases(t)
+	newClaim := claim(t, q, 1)
+
+	for _, tc := range []struct {
+		status  int
+		sendErr error
+	}{
+		{http.StatusOK, nil},
+		{http.StatusInternalServerError, errors.New("merchant failed")},
+	} {
+		rows, err := recordResult(t.Context(), testPool, oldClaim, tc.status, tc.sendErr)
+		if rows != 0 || err != nil {
+			t.Errorf("old worker's %d changed %d rows (error %v), want 0", tc.status, rows, err)
+		}
+	}
+	checkAttempts(t)
+
+	rows, err := recordResult(t.Context(), testPool, newClaim, http.StatusOK, nil)
+	if rows != 1 || err != nil {
+		t.Errorf("new worker's result changed %d rows (error %v), want 1", rows, err)
+	}
+	checkAttempts(t, "2 200 null")
+}
+
+// TestRecordResult_Atomic makes each of the two writes fail at COMMIT in turn. The other must not
+// stay behind: a delivery without its attempt, or an attempt that is made again under the same number.
+func TestRecordResult_Atomic(t *testing.T) {
+	for _, tc := range []struct{ write, table string }{
+		{"INSERT", "delivery_attempts"},
+		{"UPDATE", "deliveries"},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			createDeliveries(t, "alice-shop")
+			delivery := claim(t, db.New(testPool), 1)
+			failCommitsAfter(t, tc.write, tc.table)
+
+			if _, err := recordResult(t.Context(), testPool, delivery, http.StatusOK, nil); err == nil {
+				t.Error("recordResult succeeded, want an error")
+			}
+
+			checkDeliveryStatus(t, "processing")
+			checkAttempts(t)
+		})
+	}
 }
 
 // TestDeliveries_ProcessingNeedsLease uses direct SQL, because the claim always sets a lease.
@@ -377,11 +429,8 @@ func TestDeliverNext_NotDelivered(t *testing.T) {
 				http.Redirect(w, r, "/works", http.StatusFound)
 			}
 		}},
-		{"connection dropped", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }},
-		{"no answer in time", func(w http.ResponseWriter, r *http.Request) {
-			io.Copy(io.Discard, r.Body) // the server only notices the client giving up once this is read
-			<-r.Context().Done()
-		}},
+		{"connection dropped", dropConnection},
+		{"no answer in time", neverAnswer},
 	}
 
 	for _, tc := range cases {
@@ -399,6 +448,60 @@ func TestDeliverNext_NotDelivered(t *testing.T) {
 			checkNothingToClaim(t)
 			makeDue(t)
 			claim(t, db.New(testPool), 1)
+		})
+	}
+}
+
+// checkAttempts checks the recorded attempts of delivery 1, in order. Each is written as
+// "attempt status error", with "null" for what is missing.
+func checkAttempts(t *testing.T, want ...string) {
+	t.Helper()
+	rows, err := testPool.Query(t.Context(), `
+		SELECT concat_ws(' ', attempt, coalesce(http_status::text, 'null'), coalesce(error, 'null'))
+		FROM delivery_attempts WHERE delivery_id = 1 ORDER BY attempt`)
+	if err != nil {
+		t.Fatalf("read attempts: %v", err)
+	}
+	got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatalf("read attempts: %v", err)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("recorded attempts = %q, want %q", got, want)
+	}
+}
+
+// TestDeliverNext_RecordsAttempt checks what is kept of each way a send can end. The reasons are
+// fixed texts, because the real error can name an address on our own network.
+func TestDeliverNext_RecordsAttempt(t *testing.T) {
+	answer := func(status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }
+	}
+	hurried := testClient()
+	hurried.Timeout = 200 * time.Millisecond // the real one would make this test slow
+
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+		client  *http.Client
+		want    string
+	}{
+		{"accepted", answer(http.StatusNoContent), testClient(), "1 204 null"},
+		{"server error", answer500, testClient(), "1 500 bad status"},
+		{"redirect", answer(http.StatusFound), testClient(), "1 302 bad status"},
+		{"redirect that can't be parsed", redirectBadly, testClient(), "1 null bad status"},
+		{"connection dropped", dropConnection, testClient(), "1 null connection failed"},
+		{"no answer in time", neverAnswer, hurried, "1 null timeout"},
+		{"private address", answer(http.StatusOK), newWebhookClient(false), "1 null address not allowed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			createDeliveries(t, startMerchant(t, tc.handler))
+
+			if found, _ := deliverNext(t.Context(), testPool, tc.client); !found {
+				t.Error("deliverNext found nothing to send")
+			}
+
+			checkAttempts(t, tc.want)
 		})
 	}
 }
@@ -470,21 +573,31 @@ func TestDeliverNext_ScheduleFails(t *testing.T) {
 // answer500 is a merchant whose server always fails.
 func answer500(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
 
+// dropConnection is a merchant whose server closes the connection without an answer.
+func dropConnection(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }
+
+// neverAnswer is a merchant whose server keeps the sender waiting until it gives up.
+func neverAnswer(_ http.ResponseWriter, r *http.Request) {
+	io.Copy(io.Discard, r.Body) // the server only notices the client giving up once this is read
+	<-r.Context().Done()
+}
+
+// redirectBadly is a merchant whose server answers with a redirect to a URL that can't be parsed,
+// for which Go reports an error and no status.
+func redirectBadly(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Location", "/path-secret%zz?key=query-secret")
+	w.WriteHeader(http.StatusFound)
+}
+
 // TestDeliverNext_ErrorHidesURL fails deliveries to a URL with a secret in its path and one in its
 // query, as some platforms give out. The error is logged, so it must say what went wrong without
 // either.
 func TestDeliverNext_ErrorHidesURL(t *testing.T) {
-	dropped := startMerchant(t, func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
-	silent := startMerchant(t, func(w http.ResponseWriter, r *http.Request) {
-		io.Copy(io.Discard, r.Body) // the server only notices the client giving up once this is read
-		<-r.Context().Done()
-	})
+	dropped := startMerchant(t, dropConnection)
+	silent := startMerchant(t, neverAnswer)
 	closed := httptest.NewServer(http.NotFoundHandler())
 	closed.Close() // nothing listens there any more
-	badRedirect := startMerchant(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Location", "/path-secret%zz?key=query-secret")
-		w.WriteHeader(http.StatusFound)
-	})
+	badRedirect := startMerchant(t, redirectBadly)
 	hurried := testClient()
 	hurried.Timeout = 200 * time.Millisecond // the real one would make this test slow
 

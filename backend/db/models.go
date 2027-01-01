@@ -28,6 +28,14 @@ type Delivery struct {
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 }
 
+type DeliveryAttempt struct {
+	DeliveryID int64              `json:"delivery_id"`
+	Attempt    int32              `json:"attempt"`
+	FinishedAt pgtype.Timestamptz `json:"finished_at"`
+	HttpStatus pgtype.Int4        `json:"http_status"`
+	Error      pgtype.Text        `json:"error"`
+}
+
 type Entry struct {
 	ID         int64              `json:"id"`
 	TransferID int64              `json:"transfer_id"`

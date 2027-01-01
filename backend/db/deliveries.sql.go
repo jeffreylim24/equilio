@@ -150,6 +150,192 @@ func (q *Queries) CreateDeliveries(ctx context.Context, eventID int64) error {
 	return err
 }
 
+const createDeliveryAttempt = `-- name: CreateDeliveryAttempt :exec
+INSERT INTO delivery_attempts (delivery_id, attempt, http_status, error)
+VALUES ($1, $2, $3, $4)
+`
+
+type CreateDeliveryAttemptParams struct {
+	DeliveryID int64       `json:"delivery_id"`
+	Attempt    int32       `json:"attempt"`
+	HttpStatus pgtype.Int4 `json:"http_status"`
+	Error      pgtype.Text `json:"error"`
+}
+
+func (q *Queries) CreateDeliveryAttempt(ctx context.Context, arg CreateDeliveryAttemptParams) error {
+	_, err := q.db.Exec(ctx, createDeliveryAttempt,
+		arg.DeliveryID,
+		arg.Attempt,
+		arg.HttpStatus,
+		arg.Error,
+	)
+	return err
+}
+
+const getDelivery = `-- name: GetDelivery :one
+SELECT delivery.id, delivery.event_id, events.type AS event_type, delivery.webhook_endpoint_id, endpoint.url,
+  delivery.status, delivery.attempts,
+  (CASE WHEN delivery.status = 'pending' THEN delivery.next_attempt_at END)::timestamptz AS next_attempt_at,
+  delivery.created_at,
+  endpoint.merchant_id, events.payload
+FROM deliveries AS delivery
+JOIN webhook_endpoints AS endpoint ON endpoint.id = delivery.webhook_endpoint_id
+JOIN events ON events.id = delivery.event_id
+WHERE delivery.id = $1
+`
+
+type GetDeliveryRow struct {
+	ID                int64              `json:"id"`
+	EventID           int64              `json:"event_id"`
+	EventType         string             `json:"event_type"`
+	WebhookEndpointID int64              `json:"webhook_endpoint_id"`
+	Url               string             `json:"url"`
+	Status            string             `json:"status"`
+	Attempts          int32              `json:"attempts"`
+	NextAttemptAt     pgtype.Timestamptz `json:"next_attempt_at"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	MerchantID        int64              `json:"merchant_id"`
+	Payload           []byte             `json:"payload"`
+}
+
+// merchant_id is the owner: a delivery belongs to the merchant whose URL it goes to.
+func (q *Queries) GetDelivery(ctx context.Context, id int64) (GetDeliveryRow, error) {
+	row := q.db.QueryRow(ctx, getDelivery, id)
+	var i GetDeliveryRow
+	err := row.Scan(
+		&i.ID,
+		&i.EventID,
+		&i.EventType,
+		&i.WebhookEndpointID,
+		&i.Url,
+		&i.Status,
+		&i.Attempts,
+		&i.NextAttemptAt,
+		&i.CreatedAt,
+		&i.MerchantID,
+		&i.Payload,
+	)
+	return i, err
+}
+
+const listDeliveries = `-- name: ListDeliveries :many
+SELECT recent.id, recent.event_id, events.type AS event_type, recent.webhook_endpoint_id, endpoint.url,
+  recent.status, recent.attempts,
+  (CASE WHEN recent.status = 'pending' THEN recent.next_attempt_at END)::timestamptz AS next_attempt_at,
+  recent.created_at
+FROM webhook_endpoints AS endpoint
+CROSS JOIN LATERAL (
+  SELECT id, event_id, webhook_endpoint_id, status, attempts, next_attempt_at, locked_until, lease_id, created_at FROM deliveries
+  WHERE deliveries.webhook_endpoint_id = endpoint.id
+    AND deliveries.id < $1
+    AND ($2::text IS NULL OR deliveries.status = $2)
+  ORDER BY deliveries.id DESC
+  LIMIT $3
+) AS recent
+JOIN events ON events.id = recent.event_id
+WHERE endpoint.merchant_id = $4
+ORDER BY recent.id DESC
+LIMIT $3
+`
+
+type ListDeliveriesParams struct {
+	Before     int64       `json:"before"`
+	Status     pgtype.Text `json:"status"`
+	MaxRows    int32       `json:"max_rows"`
+	MerchantID int64       `json:"merchant_id"`
+}
+
+type ListDeliveriesRow struct {
+	ID                int64              `json:"id"`
+	EventID           int64              `json:"event_id"`
+	EventType         string             `json:"event_type"`
+	WebhookEndpointID int64              `json:"webhook_endpoint_id"`
+	Url               string             `json:"url"`
+	Status            string             `json:"status"`
+	Attempts          int32              `json:"attempts"`
+	NextAttemptAt     pgtype.Timestamptz `json:"next_attempt_at"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
+// Newest first, for all of a merchant's URLs, also those switched off. Paging by ID skips none as long
+// as one relay runs: deliveries then appear in the order of their IDs. With two, a lower ID could
+// appear after a page has gone past it.
+//
+// Takes up to a page from each URL and merges them, so that Postgres stops early in
+// deliveries_by_endpoint. With a plain join it can read every merchant's deliveries to find a few.
+func (q *Queries) ListDeliveries(ctx context.Context, arg ListDeliveriesParams) ([]ListDeliveriesRow, error) {
+	rows, err := q.db.Query(ctx, listDeliveries,
+		arg.Before,
+		arg.Status,
+		arg.MaxRows,
+		arg.MerchantID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDeliveriesRow{}
+	for rows.Next() {
+		var i ListDeliveriesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.EventID,
+			&i.EventType,
+			&i.WebhookEndpointID,
+			&i.Url,
+			&i.Status,
+			&i.Attempts,
+			&i.NextAttemptAt,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDeliveryAttempts = `-- name: ListDeliveryAttempts :many
+SELECT attempt, finished_at, http_status, error FROM delivery_attempts
+WHERE delivery_id = $1
+ORDER BY attempt
+`
+
+type ListDeliveryAttemptsRow struct {
+	Attempt    int32              `json:"attempt"`
+	FinishedAt pgtype.Timestamptz `json:"finished_at"`
+	HttpStatus pgtype.Int4        `json:"http_status"`
+	Error      pgtype.Text        `json:"error"`
+}
+
+func (q *Queries) ListDeliveryAttempts(ctx context.Context, deliveryID int64) ([]ListDeliveryAttemptsRow, error) {
+	rows, err := q.db.Query(ctx, listDeliveryAttempts, deliveryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDeliveryAttemptsRow{}
+	for rows.Next() {
+		var i ListDeliveryAttemptsRow
+		if err := rows.Scan(
+			&i.Attempt,
+			&i.FinishedAt,
+			&i.HttpStatus,
+			&i.Error,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markDelivered = `-- name: MarkDelivered :execrows
 UPDATE deliveries
 SET status = 'delivered'

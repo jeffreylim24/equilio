@@ -113,3 +113,49 @@ WHERE id = @id AND lease_id = @lease_id;
 UPDATE deliveries
 SET status = 'canceled', lease_id = NULL, locked_until = NULL
 WHERE webhook_endpoint_id = @webhook_endpoint_id AND status IN ('pending', 'processing');
+
+-- name: CreateDeliveryAttempt :exec
+INSERT INTO delivery_attempts (delivery_id, attempt, http_status, error)
+VALUES (@delivery_id, @attempt, @http_status, @error);
+
+-- name: ListDeliveryAttempts :many
+SELECT attempt, finished_at, http_status, error FROM delivery_attempts
+WHERE delivery_id = @delivery_id
+ORDER BY attempt;
+
+-- Newest first, for all of a merchant's URLs, also those switched off. Paging by ID skips none as long
+-- as one relay runs: deliveries then appear in the order of their IDs. With two, a lower ID could
+-- appear after a page has gone past it.
+--
+-- Takes up to a page from each URL and merges them, so that Postgres stops early in
+-- deliveries_by_endpoint. With a plain join it can read every merchant's deliveries to find a few.
+-- name: ListDeliveries :many
+SELECT recent.id, recent.event_id, events.type AS event_type, recent.webhook_endpoint_id, endpoint.url,
+  recent.status, recent.attempts,
+  (CASE WHEN recent.status = 'pending' THEN recent.next_attempt_at END)::timestamptz AS next_attempt_at,
+  recent.created_at
+FROM webhook_endpoints AS endpoint
+CROSS JOIN LATERAL (
+  SELECT * FROM deliveries
+  WHERE deliveries.webhook_endpoint_id = endpoint.id
+    AND deliveries.id < @before
+    AND (sqlc.narg(status)::text IS NULL OR deliveries.status = sqlc.narg(status))
+  ORDER BY deliveries.id DESC
+  LIMIT @max_rows
+) AS recent
+JOIN events ON events.id = recent.event_id
+WHERE endpoint.merchant_id = @merchant_id
+ORDER BY recent.id DESC
+LIMIT @max_rows;
+
+-- merchant_id is the owner: a delivery belongs to the merchant whose URL it goes to.
+-- name: GetDelivery :one
+SELECT delivery.id, delivery.event_id, events.type AS event_type, delivery.webhook_endpoint_id, endpoint.url,
+  delivery.status, delivery.attempts,
+  (CASE WHEN delivery.status = 'pending' THEN delivery.next_attempt_at END)::timestamptz AS next_attempt_at,
+  delivery.created_at,
+  endpoint.merchant_id, events.payload
+FROM deliveries AS delivery
+JOIN webhook_endpoints AS endpoint ON endpoint.id = delivery.webhook_endpoint_id
+JOIN events ON events.id = delivery.event_id
+WHERE delivery.id = @id;
