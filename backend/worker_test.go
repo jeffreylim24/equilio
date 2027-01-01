@@ -403,6 +403,25 @@ func TestDeliverNext_NotDelivered(t *testing.T) {
 	}
 }
 
+// TestDeliverNext_ClaimFails breaks the database before anything is sent. The worker must report that
+// it found nothing, or it would try again without a pause for as long as the database is down.
+func TestDeliverNext_ClaimFails(t *testing.T) {
+	var received atomic.Int32
+	createDeliveries(t, startMerchant(t, func(http.ResponseWriter, *http.Request) { received.Add(1) }))
+	injectFault(t,
+		"ALTER TABLE deliveries ADD CONSTRAINT test_block_claim CHECK (status <> 'processing')",
+		"ALTER TABLE deliveries DROP CONSTRAINT test_block_claim")
+
+	if found, err := deliverNext(t.Context(), testPool, testClient()); found || err == nil {
+		t.Errorf("deliverNext = %t, %v, want false and an error", found, err)
+	}
+
+	checkDeliveryStatus(t, "pending")
+	if n := received.Load(); n != 0 {
+		t.Errorf("merchant received %d requests, want 0", n)
+	}
+}
+
 // TestDeliverNext_MarkFails breaks the database after the merchant has answered 200. We can't
 // record that, so the delivery must be sent again: twice is safe, never is not.
 func TestDeliverNext_MarkFails(t *testing.T) {
