@@ -4,9 +4,10 @@
 
 A small Stripe-style **payments ledger and webhook service**, written in Go on PostgreSQL.
 
-Merchants hold accounts, move money between them through an API, and are told about each transfer
-through signed webhooks. It has few features on purpose. The goal is that every one of them stays
-correct when requests race each other, processes crash, and clients retry, and that tests prove it.
+Merchants hold accounts, move money through an API, and are told about each movement through signed
+webhooks. The money is simulated: no bank or card network is involved. The service has few features on
+purpose. The goal is that every one of them stays correct when requests race each other, processes crash,
+and clients retry, and that tests prove it.
 
 > **Status: work in progress.** Payments and webhooks work and are tested, also under load. A dashboard and
 > deployment are next. See [Roadmap](#roadmap).
@@ -17,10 +18,11 @@ Each guarantee has a test on real Postgres that fails when the protection is rem
 
 | Guarantee | How | Proved by |
 | --- | --- | --- |
-| Concurrent transfers can't overdraw an account | The balance is checked while holding a row lock (`SELECT ... FOR UPDATE`) | 50 withdrawals of 10 at once from a balance of 100: exactly 10 succeed, 40 get `409` |
-| Opposite transfers don't deadlock | Both accounts are locked, lowest ID first | 50 transfers at once, half A→B and half B→A: all succeed |
+| Concurrent transfers and withdrawals can't overdraw an account | The balance is checked while holding a row lock (`SELECT ... FOR UPDATE`) | 50 withdrawals of 10 at once from a balance of 100: exactly 10 succeed, 40 get `409` |
+| Money moving in opposite directions doesn't deadlock | Both accounts are locked, lowest ID first | Deposits, withdrawals and transfers both ways, 80 at once: all succeed |
 | A retry never pays twice | Idempotency keys, unique per merchant and saved in the same transaction as the transfer | The same request 50 times at once: one transfer, and all 50 get the same response |
-| A failed transfer leaves nothing behind | Balances, transfer and ledger entries are written in one transaction | The last write is forced to fail: everything is rolled back |
+| A key can't pass one kind of request off as another | The key is saved with its operation: transfer, deposit or withdrawal | A deposit's key and body sent as a withdrawal, and the other way round: `422`, and nothing moves |
+| A failed transfer, deposit or withdrawal leaves nothing behind | Balances, transfer and ledger entries are written in one transaction | The last write is forced to fail: everything is rolled back |
 | Money isn't created or lost unnoticed | Double-entry ledger in integer cents, append-only through database triggers, checked by a reconciler | Damage planted in the ledger is reported exactly |
 | Merchants can only spend and see their own money | API keys, stored only as SHA-256 hashes, and an ownership check | Another merchant's account, or the internal funding account: `403` |
 | A merchant can't have more than 100 accounts, however fast they ask | The merchant's row is locked while the accounts are counted and the new one is inserted | 50 requests at once with room for one more: one succeeds, 49 get `409` |
@@ -132,12 +134,21 @@ Every request except sign-up needs an API key: `Authorization: Bearer <key>`. A 
 | `POST` | `/accounts` | `{"name": "..."}` | `201` with the account, owned by the caller | `400` invalid name, `409` you already have 100 accounts |
 | `GET` | `/accounts` | | `200` with `{"data": [...]}`: all your accounts, lowest ID first | |
 | `GET` | `/accounts/{id}` | | `200` with the account | `400` bad ID, `403` not yours, `404` not found |
-| `POST` | `/transfers` | `{"from_account_id": 2, "to_account_id": 3, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your `from` account or sending to the funding account, `404` account not found, `409` insufficient balance, `422` key reused with a different body |
+| `POST` | `/transfers` | `{"from_account_id": 2, "to_account_id": 3, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your `from` account or sending to the funding account, `404` account not found, `409` insufficient balance, `422` key already used for a different request |
+| `POST` | `/test/deposits` | `{"account_id": 2, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your account, `404` account not found, `422` key already used for a different request |
+| `POST` | `/test/withdrawals` | `{"account_id": 2, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your account, `404` account not found, `409` insufficient balance, `422` key already used for a different request |
 
-`POST /transfers` also needs an `Idempotency-Key` header of up to 255 bytes. Sending the same key and body again returns the
-original response without moving money again. You can send *to* any merchant's account, but only *from* your own.
+The three `POST` requests that move money (`/transfers`, `/test/deposits` and `/test/withdrawals`) also
+need an `Idempotency-Key` header of up to 255 bytes. Sending the same request with the same key again
+returns the original response without moving money again. One set of keys covers all three, so a key used
+for a deposit can't be used for a withdrawal or a transfer. A refused request doesn't use up its key.
+
+You can send *to* any merchant's account, but only *from* your own.
 
 Names can be up to 200 characters. Amounts are integer cents (SGD).
+
+The two `/test` endpoints stand in for a bank: a deposit brings simulated money into one of your accounts,
+and a withdrawal takes it out again. One deposit or withdrawal can be at most 1,000,000 cents.
 
 ### Try it
 
@@ -158,25 +169,62 @@ curl -s localhost:8080/accounts -H "Authorization: Bearer $KEY"
 # {"data":[{"id":2,"name":"Savings","balance":0,"is_funding":false,"merchant_id":1}]}
 ```
 
-Account 1 is the internal funding account, which stands for the outside world. Money enters only as a
-transfer from it, through an internal function that no API route reaches. There is no command for that
-yet, so new accounts stay at 0 outside the tests. Merchants can't send money to it either.
+A new account holds nothing, so deposit some money first. Use the account `id` from the answer above:
+
+```sh
+curl -s -X POST localhost:8080/test/deposits \
+  -H "Authorization: Bearer $KEY" -H "Idempotency-Key: deposit-1" \
+  -d '{"account_id": 2, "amount": 1000}'
+# {"id":1,"from_account_id":1,"to_account_id":2,"amount":1000,"type":"deposit","created_at":"..."}
+```
+
+Open a second account and move some of the money into it:
+
+```sh
+curl -s -X POST localhost:8080/accounts \
+  -H "Authorization: Bearer $KEY" -d '{"name": "Spending"}'
+# {"id":3,"name":"Spending","balance":0,"is_funding":false,"merchant_id":1}
+
+curl -s -X POST localhost:8080/transfers \
+  -H "Authorization: Bearer $KEY" -H "Idempotency-Key: transfer-1" \
+  -d '{"from_account_id": 2, "to_account_id": 3, "amount": 300}'
+# {"id":2,"from_account_id":2,"to_account_id":3,"amount":300,"type":"transfer","created_at":"..."}
+```
+
+Then take some out:
+
+```sh
+curl -s -X POST localhost:8080/test/withdrawals \
+  -H "Authorization: Bearer $KEY" -H "Idempotency-Key: withdrawal-1" \
+  -d '{"account_id": 3, "amount": 100}'
+# {"id":3,"from_account_id":3,"to_account_id":1,"amount":100,"type":"withdrawal","created_at":"..."}
+
+curl -s localhost:8080/accounts -H "Authorization: Bearer $KEY"
+# {"data":[{"id":2,"name":"Savings","balance":700,"is_funding":false,"merchant_id":1},{"id":3,"name":"Spending","balance":200,"is_funding":false,"merchant_id":1}]}
+```
+
+Run any of the three again with the same key and you get the same answer, and no more money moves.
+
+The IDs above are those of a new database. Account 1 is the internal funding account, which stands for the
+outside world: a deposit is a transfer from it and a withdrawal is a transfer to it, so the ledger always
+adds up to zero. It belongs to no merchant, and `POST /transfers` refuses to send money to it.
 
 ## Webhooks
 
 ```
-transfer ──> events ──> relay ──> deliveries ──> workers ──> merchant's server
+movement ──> events ──> relay ──> deliveries ──> workers ──> merchant's server
  (one transaction)     (who to tell)             (send, retry)
 ```
 
-Every transfer and deposit is announced to the merchants on both sides, once for each URL they have:
+Every movement of money is announced to the merchants whose accounts it touches, once for each URL they
+have. The event's `type` is `transfer.created`, `deposit.created` or `withdrawal.created`:
 
 ```http
 POST /webhooks
 Content-Type: application/json
 Equilio-Signature: t=1798502400,v1=5f8a...
 
-{"id": 981, "type": "transfer.created", "data": {"id": 42, "from_account_id": 2, "to_account_id": 3, "amount": 500, "created_at": "..."}}
+{"id": 981, "type": "transfer.created", "data": {"id": 42, "type": "transfer", "amount": 500, "created_at": "...", "to_account_id": 3, "from_account_id": 2}}
 ```
 
 To receive them safely, a merchant should:
@@ -211,11 +259,12 @@ equilio/
     │   # API: handles requests
     ├── routes.go                every endpoint
     ├── auth.go                  API key check, account ownership
-    ├── handlers.go              shared request and response helpers, the transfer endpoint
+    ├── handlers.go              shared request and response helpers
+    ├── transfers.go             the transfer, test deposit and test withdrawal endpoints
     ├── merchants.go             sign-up
     ├── accounts.go              create (up to the limit), list and read accounts
     ├── idempotency.go           claim a key, replay or save its response
-    ├── money.go                 locking, moving money, saving events, internal deposits
+    ├── money.go                 locking, moving money, saving events
     │
     │   # Webhooks: run in the background
     ├── loop.go                  the loop that the relay and the workers run in
@@ -239,6 +288,7 @@ equilio/
 - [x] Double-entry, append-only ledger and a reconciler that checks it
 - [x] Idempotency keys
 - [x] Merchant API keys and account ownership
+- [x] Simulated deposits and withdrawals
 - [x] Transactional outbox, relay and webhook delivery worker
 - [x] Fake merchant receiver with failure knobs, and crash tests
 - [x] CI on every push
