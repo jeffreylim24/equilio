@@ -219,6 +219,18 @@ func postTransferWithKey(caller, key string, from, to, amount int64) *httptest.R
 	})
 }
 
+// postTest sends POST path, one of the two test money endpoints, for one account. caller is the
+// merchant's name, as given to createAccount.
+func postTest(caller, path, key string, accountID, amount int64) *httptest.ResponseRecorder {
+	return send(request{
+		method:         http.MethodPost,
+		path:           path,
+		apiKey:         caller + "-key",
+		idempotencyKey: key,
+		body:           fmt.Sprintf(`{"account_id": %d, "amount": %d}`, accountID, amount),
+	})
+}
+
 // newTransferRequest builds POST /transfers for a server on the network. caller is the merchant's
 // name, as given to createAccount.
 func newTransferRequest(ctx context.Context, baseURL, caller, key, body string) (*http.Request, error) {

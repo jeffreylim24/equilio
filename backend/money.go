@@ -141,6 +141,15 @@ func transferBetween(ctx context.Context, q *db.Queries, merchantID, fromID, toI
 	return moveMoney(ctx, q, opTransfer, fromID, toID, amount)
 }
 
+// checkTestAccount refuses, with a *clientError, to move simulated money in or out of an account
+// that the merchant doesn't own. The funding account has no owner, so it is always refused.
+func checkTestAccount(account db.Account, merchantID int64) error {
+	if !isOwnedBy(account, merchantID) {
+		return &clientError{status: http.StatusForbidden, msg: "account belongs to another merchant"}
+	}
+	return nil
+}
+
 // deposit brings amount cents into the system: a transfer from the funding account to
 // accountID, which the merchant must own. It has no balance check, because the funding account
 // may go negative. It refuses with a *clientError or an *accountNotFoundError.
@@ -156,9 +165,32 @@ func deposit(ctx context.Context, q *db.Queries, merchantID, accountID, amount i
 	if err != nil {
 		return db.Transfer{}, err
 	}
-	// The funding account has no owner, so this refuses it too.
-	if !isOwnedBy(account, merchantID) {
-		return db.Transfer{}, &clientError{status: http.StatusForbidden, msg: "account belongs to another merchant"}
+	if err := checkTestAccount(account, merchantID); err != nil {
+		return db.Transfer{}, err
 	}
 	return moveMoney(ctx, q, opDeposit, fundingID, accountID, amount)
+}
+
+// withdraw takes amount cents out of the system: a transfer from accountID, which the merchant
+// must own, to the funding account. It refuses with a *clientError or an *accountNotFoundError.
+//
+// q must be in a transaction, which the caller commits. It is not idempotent by itself.
+func withdraw(ctx context.Context, q *db.Queries, merchantID, accountID, amount int64) (db.Transfer, error) {
+	fundingID, err := q.GetFundingAccountID(ctx)
+	if err != nil {
+		return db.Transfer{}, fmt.Errorf("get funding account: %w", err)
+	}
+	// Locked so the balance check sees the committed balance, not a stale one.
+	account, _, err := lockAccounts(ctx, q, accountID, fundingID)
+	if err != nil {
+		return db.Transfer{}, err
+	}
+	// Before the balance check, so a 409 can't be used to probe someone else's balance.
+	if err := checkTestAccount(account, merchantID); err != nil {
+		return db.Transfer{}, err
+	}
+	if amount > account.Balance {
+		return db.Transfer{}, &clientError{status: http.StatusConflict, msg: "insufficient balance"}
+	}
+	return moveMoney(ctx, q, opWithdrawal, accountID, fundingID, amount)
 }

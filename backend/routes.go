@@ -11,5 +11,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /accounts", s.requireMerchant(s.handleListAccounts))
 	mux.HandleFunc("GET /accounts/{id}", s.requireMerchant(s.handleGetAccountByID))
 	mux.HandleFunc("POST /transfers", s.requireMerchant(s.handleCreateTransfer))
+	// "test" because the money is simulated: no bank is involved.
+	mux.HandleFunc("POST /test/deposits", s.requireMerchant(s.handleCreateTestDeposit))
+	mux.HandleFunc("POST /test/withdrawals", s.requireMerchant(s.handleCreateTestWithdrawal))
 	return mux
 }

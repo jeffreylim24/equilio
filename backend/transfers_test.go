@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/jeffreylim24/equilio/backend/db"
 )
 
 // TestParseTransferRequest_SmallestValues checks that 1 is allowed everywhere 0 is refused: the
@@ -262,4 +264,280 @@ func TestCreateTransfer_Crossfire(t *testing.T) {
 	checkTransfersFrom(t, alice.ID, 25)
 	checkTransfersFrom(t, bob.ID, 25)
 	checkLedgerClean(t)
+}
+
+// testMoneyPaths are the two endpoints that simulate money entering and leaving.
+var testMoneyPaths = []string{"/test/deposits", "/test/withdrawals"}
+
+// checkKeyOperation checks which kind of movement an idempotency key was saved for.
+func checkKeyOperation(t *testing.T, key, want string) {
+	t.Helper()
+	var got string
+	err := testPool.QueryRow(t.Context(),
+		"SELECT operation FROM idempotency_keys WHERE idempotency_key = $1", key).Scan(&got)
+	if err != nil {
+		t.Fatalf("read operation of key %q: %v", key, err)
+	}
+	if got != want {
+		t.Errorf("key %q saved for operation %q, want %q", key, got, want)
+	}
+}
+
+func TestTestDeposit(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+
+	rec := postTest("Alice", "/test/deposits", "k", alice.ID, 500)
+
+	checkStatus(t, rec, http.StatusCreated)
+	got := decode[db.Transfer](t, rec)
+	if got.Type != "deposit" || got.FromAccountID != fundingID || got.ToAccountID != alice.ID || got.Amount != 500 {
+		t.Errorf("transfer = %+v, want a deposit of 500 from %d to %d", got, fundingID, alice.ID)
+	}
+	checkKeyOperation(t, "k", "deposit")
+	checkBalances(t, map[int64]int64{fundingID: -500, alice.ID: 500})
+	checkLedgerClean(t)
+}
+
+func TestTestWithdrawal(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	seed(t, alice.ID, 500)
+
+	rec := postTest("Alice", "/test/withdrawals", "k", alice.ID, 200)
+
+	checkStatus(t, rec, http.StatusCreated)
+	got := decode[db.Transfer](t, rec)
+	if got.Type != "withdrawal" || got.FromAccountID != alice.ID || got.ToAccountID != fundingID || got.Amount != 200 {
+		t.Errorf("transfer = %+v, want a withdrawal of 200 from %d to %d", got, alice.ID, fundingID)
+	}
+	checkKeyOperation(t, "k", "withdrawal")
+	checkBalances(t, map[int64]int64{fundingID: -300, alice.ID: 300})
+	checkLedgerClean(t)
+}
+
+// TestTestMoney_Refused sends both endpoints requests that each break one rule. Nothing may move.
+func TestTestMoney_Refused(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 500)
+	seed(t, bob.ID, 500)
+
+	const badAmount = "amount must be from 1 to 1000000 cents"
+	for _, path := range testMoneyPaths {
+		for _, tc := range []struct {
+			name              string
+			caller, key       string
+			accountID, amount int64
+			wantStatus        int
+			wantError         string
+		}{
+			{"amount zero", "Alice", "k", alice.ID, 0, http.StatusBadRequest, badAmount},
+			{"amount negative", "Alice", "k", alice.ID, -1, http.StatusBadRequest, badAmount},
+			{"amount over the maximum", "Alice", "k", alice.ID, 1_000_001, http.StatusBadRequest, badAmount},
+			{"account ID zero", "Alice", "k", 0, 10, http.StatusBadRequest, "invalid ID"},
+			{"account ID negative", "Alice", "k", -1, 10, http.StatusBadRequest, "invalid ID"},
+			{"no key", "Alice", "", alice.ID, 10, http.StatusBadRequest, "missing Idempotency-Key header"},
+			{"unknown API key", "Mallory", "k", alice.ID, 10, http.StatusUnauthorized, "missing or invalid API key"},
+			{"another merchant's account", "Alice", "k", bob.ID, 10, http.StatusForbidden, "account belongs to another merchant"},
+			// A 409 here would tell Alice that Bob holds less than this.
+			{"more than another merchant holds", "Alice", "k", bob.ID, 501, http.StatusForbidden, "account belongs to another merchant"},
+			{"funding account", "Alice", "k", fundingID, 10, http.StatusForbidden, "account belongs to another merchant"},
+		} {
+			t.Run(path+" "+tc.name, func(t *testing.T) {
+				rec := postTest(tc.caller, path, tc.key, tc.accountID, tc.amount)
+
+				checkStatus(t, rec, tc.wantStatus)
+				if got := errorMessage(t, rec); got != tc.wantError {
+					t.Errorf("error = %q, want %q", got, tc.wantError)
+				}
+				checkBalances(t, map[int64]int64{fundingID: -1000, alice.ID: 500, bob.ID: 500})
+				checkLedgerClean(t)
+			})
+		}
+
+		t.Run(path+" unknown account", func(t *testing.T) {
+			rec := postTest("Alice", path, "k", 999, 10)
+
+			checkStatus(t, rec, http.StatusNotFound)
+			if got := errorMessage(t, rec); !strings.HasSuffix(got, "account 999 not found") {
+				t.Errorf("error = %q, want it to say account 999 was not found", got)
+			}
+			checkBalances(t, map[int64]int64{fundingID: -1000, alice.ID: 500, bob.ID: 500})
+			checkLedgerClean(t)
+		})
+
+		t.Run(path+" malformed JSON", func(t *testing.T) {
+			rec := send(request{method: http.MethodPost, path: path, apiKey: "Alice-key", idempotencyKey: "k", body: `{"account_id": `})
+
+			checkStatus(t, rec, http.StatusBadRequest)
+			if got := errorMessage(t, rec); got != "invalid JSON body" {
+				t.Errorf("error = %q, want %q", got, "invalid JSON body")
+			}
+			checkBalances(t, map[int64]int64{fundingID: -1000, alice.ID: 500, bob.ID: 500})
+			checkLedgerClean(t)
+		})
+	}
+
+	t.Run("withdrawal of more than the balance", func(t *testing.T) {
+		rec := postTest("Alice", "/test/withdrawals", "k", alice.ID, 501)
+
+		checkStatus(t, rec, http.StatusConflict)
+		if got := errorMessage(t, rec); got != "insufficient balance" {
+			t.Errorf("error = %q, want %q", got, "insufficient balance")
+		}
+		checkBalances(t, map[int64]int64{fundingID: -1000, alice.ID: 500, bob.ID: 500})
+		checkLedgerClean(t)
+	})
+
+	t.Run("exactly the maximum", func(t *testing.T) {
+		checkStatus(t, postTest("Alice", "/test/deposits", "max-in", alice.ID, 1_000_000), http.StatusCreated)
+		checkStatus(t, postTest("Alice", "/test/withdrawals", "max-out", alice.ID, 1_000_000), http.StatusCreated)
+		checkBalances(t, map[int64]int64{fundingID: -1000, alice.ID: 500})
+		checkLedgerClean(t)
+	})
+}
+
+// TestTestWithdrawal_Concurrent sends 50 simultaneous 10-cent withdrawals from an account holding
+// 100, so exactly 10 can succeed.
+func TestTestWithdrawal_Concurrent(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	seed(t, alice.ID, 100)
+
+	recs := sendAtOnce(50, func(int) *httptest.ResponseRecorder {
+		return postTest("Alice", "/test/withdrawals", rand.Text(), alice.ID, 10)
+	})
+
+	got := countStatuses(recs)
+	if got[http.StatusCreated] != 10 || got[http.StatusConflict] != 40 {
+		t.Errorf("statuses = %v, want 10 x 201, 40 x 409", got)
+	}
+	checkBalances(t, map[int64]int64{fundingID: 0, alice.ID: 0})
+	checkTransfersFrom(t, alice.ID, 10)
+	checkLedgerClean(t)
+}
+
+// TestTestDeposit_SameKeyConcurrent sends one deposit 50 times at once. Only one may happen.
+func TestTestDeposit_SameKeyConcurrent(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+
+	recs := sendAtOnce(50, func(int) *httptest.ResponseRecorder {
+		return postTest("Alice", "/test/deposits", "k", alice.ID, 500)
+	})
+
+	if got := countStatuses(recs); got[http.StatusCreated] != 50 {
+		t.Fatalf("statuses = %v, want 50 x 201", got)
+	}
+	ids := map[int64]bool{}
+	for _, rec := range recs {
+		ids[decode[db.Transfer](t, rec).ID] = true
+	}
+	if len(ids) != 1 {
+		t.Errorf("transfer IDs = %v, want one", ids)
+	}
+	checkBalances(t, map[int64]int64{fundingID: -500, alice.ID: 500})
+	checkLedgerClean(t)
+}
+
+// TestTestMoney_KeyReusedAcrossOperations reuses a key with the same body on the other endpoint,
+// in both orders. Replaying the first answer would claim that the second movement happened.
+func TestTestMoney_KeyReusedAcrossOperations(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second string
+		wantBalance   int64
+	}{
+		{"deposit then withdrawal", "/test/deposits", "/test/withdrawals", 1500},
+		{"withdrawal then deposit", "/test/withdrawals", "/test/deposits", 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fundingID := resetDB(t)
+			alice := createAccount(t, "Alice")
+			seed(t, alice.ID, 1000)
+			checkStatus(t, postTest("Alice", tc.first, "k", alice.ID, 500), http.StatusCreated)
+
+			rec := postTest("Alice", tc.second, "k", alice.ID, 500)
+
+			checkStatus(t, rec, http.StatusUnprocessableEntity)
+			if got := errorMessage(t, rec); got != "idempotency key already used for a different request" {
+				t.Errorf("error = %q, want the reused key", got)
+			}
+			checkBalances(t, map[int64]int64{fundingID: -tc.wantBalance, alice.ID: tc.wantBalance})
+			checkLedgerClean(t)
+		})
+	}
+}
+
+// TestTestWithdrawal_RefusalFreesKey checks that a refused withdrawal can be retried with the
+// same key once there is money.
+func TestTestWithdrawal_RefusalFreesKey(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	checkStatus(t, postTest("Alice", "/test/withdrawals", "k", alice.ID, 100), http.StatusConflict)
+
+	seed(t, alice.ID, 100)
+
+	checkStatus(t, postTest("Alice", "/test/withdrawals", "k", alice.ID, 100), http.StatusCreated)
+	checkBalances(t, map[int64]int64{fundingID: 0, alice.ID: 0})
+	checkLedgerClean(t)
+}
+
+// TestTestMoney_NoDeadlock runs deposits, withdrawals and transfers in both directions at once.
+// They share accounts, including the funding account, so locks taken in different orders would
+// deadlock.
+func TestTestMoney_NoDeadlock(t *testing.T) {
+	fundingID := resetDB(t)
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	seed(t, alice.ID, 1000)
+	seed(t, bob.ID, 1000)
+
+	recs := sendAtOnce(80, func(i int) *httptest.ResponseRecorder {
+		switch i % 4 {
+		case 0:
+			return postTest("Alice", "/test/deposits", rand.Text(), alice.ID, 10)
+		case 1:
+			return postTest("Bob", "/test/withdrawals", rand.Text(), bob.ID, 10)
+		case 2:
+			return postTransfer("Alice", alice.ID, bob.ID, 10)
+		default:
+			return postTransfer("Bob", bob.ID, alice.ID, 10)
+		}
+	})
+
+	if got := countStatuses(recs); got[http.StatusCreated] != 80 {
+		t.Errorf("statuses = %v, want 80 x 201", got)
+	}
+	checkBalances(t, map[int64]int64{fundingID: -2000, alice.ID: 1200, bob.ID: 800})
+	checkLedgerClean(t)
+}
+
+// TestTestMoney_RollsBack fails each endpoint at its last ledger write, and again at COMMIT.
+// Neither may move money or answer 201.
+func TestTestMoney_RollsBack(t *testing.T) {
+	for _, path := range testMoneyPaths {
+		for _, fault := range []struct {
+			name   string
+			inject func(t *testing.T)
+		}{
+			{"last entry fails", blockCredits},
+			{"commit fails", func(t *testing.T) { failCommits(t, "entries") }},
+		} {
+			t.Run(path+" "+fault.name, func(t *testing.T) {
+				fundingID := resetDB(t)
+				alice := createAccount(t, "Alice")
+				seed(t, alice.ID, 100)
+				fault.inject(t)
+
+				rec := postTest("Alice", path, "k", alice.ID, 30)
+
+				checkStatus(t, rec, http.StatusInternalServerError)
+				checkBalances(t, map[int64]int64{fundingID: -100, alice.ID: 100})
+				checkLedgerClean(t)
+			})
+		}
+	}
 }

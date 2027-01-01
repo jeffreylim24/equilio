@@ -53,7 +53,7 @@ func (s *Server) openAccount(ctx context.Context, merchantID int64, name string)
 
 // handleCreateAccount handles POST /accounts. The body is {"name": "..."};
 // it returns 201 with the new account, owned by the calling merchant. Balance
-// always starts at 0: the API never creates money.
+// always starts at 0: money comes in only through a deposit or a transfer.
 //
 // Errors:
 //   - 400: malformed JSON, or a name that is blank, over 200 characters or contains a null character

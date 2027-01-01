@@ -13,12 +13,39 @@ import (
 // well under the size Postgres can index (about 2,700 bytes).
 const maxIdempotencyKeyBytes = 255
 
+// maxTestAmount is the most one simulated deposit or withdrawal can move, in cents.
+const maxTestAmount = 1_000_000
+
 // transferRequest is the validated input of POST /transfers.
 type transferRequest struct {
 	FromAccountID  int64  `json:"from_account_id"`
 	ToAccountID    int64  `json:"to_account_id"`
 	Amount         int64  `json:"amount"`
 	IdempotencyKey string `json:"-"` // from the header, so not part of the body
+}
+
+// testMoneyRequest is the validated input of POST /test/deposits and POST /test/withdrawals.
+type testMoneyRequest struct {
+	AccountID      int64  `json:"account_id"`
+	Amount         int64  `json:"amount"`
+	IdempotencyKey string `json:"-"`
+}
+
+// parseIdempotencyKey reads and validates the Idempotency-Key header. Its errors are all
+// *clientError.
+func parseIdempotencyKey(r *http.Request) (string, error) {
+	key := r.Header.Get("Idempotency-Key")
+	if key == "" {
+		return "", badRequest("missing Idempotency-Key header")
+	}
+	if len(key) > maxIdempotencyKeyBytes {
+		return "", badRequest(fmt.Sprintf("Idempotency-Key must be at most %d bytes", maxIdempotencyKeyBytes))
+	}
+	// Unlike JSON text, a header can hold any bytes, and Postgres only stores valid UTF-8.
+	if !utf8.ValidString(key) {
+		return "", badRequest("Idempotency-Key must be valid UTF-8")
+	}
+	return key, nil
 }
 
 // parseTransferRequest reads and validates the body and the Idempotency-Key header. Its
@@ -38,18 +65,27 @@ func parseTransferRequest(r *http.Request) (transferRequest, error) {
 		return req, badRequest("invalid amount")
 	}
 
-	req.IdempotencyKey = r.Header.Get("Idempotency-Key")
-	if req.IdempotencyKey == "" {
-		return req, badRequest("missing Idempotency-Key header")
+	key, err := parseIdempotencyKey(r)
+	req.IdempotencyKey = key
+	return req, err
+}
+
+// parseTestMoneyRequest reads and validates the body and the Idempotency-Key header. Its errors
+// are all *clientError.
+func parseTestMoneyRequest(r *http.Request) (testMoneyRequest, error) {
+	var req testMoneyRequest
+	if err := decodeBody(r, &req); err != nil {
+		return req, err
 	}
-	if len(req.IdempotencyKey) > maxIdempotencyKeyBytes {
-		return req, badRequest(fmt.Sprintf("Idempotency-Key must be at most %d bytes", maxIdempotencyKeyBytes))
+	if req.AccountID <= 0 {
+		return req, badRequest("invalid ID")
 	}
-	// Unlike JSON text, a header can hold any bytes, and Postgres only stores valid UTF-8.
-	if !utf8.ValidString(req.IdempotencyKey) {
-		return req, badRequest("Idempotency-Key must be valid UTF-8")
+	if req.Amount <= 0 || req.Amount > maxTestAmount {
+		return req, badRequest(fmt.Sprintf("amount must be from 1 to %d cents", maxTestAmount))
 	}
-	return req, nil
+	key, err := parseIdempotencyKey(r)
+	req.IdempotencyKey = key
+	return req, err
 }
 
 // handleCreateTransfer handles POST /transfers: it moves amount cents between two
@@ -76,6 +112,55 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, me
 	s.moveOnce(w, r, merchantID, opTransfer, req.IdempotencyKey, req,
 		func(ctx context.Context, q *db.Queries) (db.Transfer, error) {
 			return transferBetween(ctx, q, merchantID, req.FromAccountID, req.ToAccountID, req.Amount)
+		})
+}
+
+// handleCreateTestDeposit handles POST /test/deposits: it puts amount cents of simulated money
+// into one of the merchant's accounts and returns 201 with the transfer from the funding account.
+// The body is {"account_id": 2, "amount": 500}.
+//
+// The Idempotency-Key header works as it does for POST /transfers.
+//
+// Errors:
+//   - 400: bad input, an amount over maxTestAmount, or a key that is missing, too long or not valid UTF-8
+//   - 401: missing or invalid API key
+//   - 403: account belongs to another merchant, or is the funding account
+//   - 404: unknown account
+//   - 422: key already used for a different request
+func (s *Server) handleCreateTestDeposit(w http.ResponseWriter, r *http.Request, merchantID int64) {
+	s.createTestMoney(w, r, merchantID, opDeposit, deposit)
+}
+
+// handleCreateTestWithdrawal handles POST /test/withdrawals: it takes amount cents of simulated
+// money out of one of the merchant's accounts and returns 201 with the transfer to the funding
+// account. The body is {"account_id": 2, "amount": 500}.
+//
+// The Idempotency-Key header works as it does for POST /transfers.
+//
+// Errors:
+//   - 400: bad input, an amount over maxTestAmount, or a key that is missing, too long or not valid UTF-8
+//   - 401: missing or invalid API key
+//   - 403: account belongs to another merchant, or is the funding account
+//   - 404: unknown account
+//   - 409: insufficient balance
+//   - 422: key already used for a different request
+func (s *Server) handleCreateTestWithdrawal(w http.ResponseWriter, r *http.Request, merchantID int64) {
+	s.createTestMoney(w, r, merchantID, opWithdrawal, withdraw)
+}
+
+// createTestMoney answers a request for either test endpoint, which differ only in the operation
+// and in the function that moves the money.
+func (s *Server) createTestMoney(w http.ResponseWriter, r *http.Request, merchantID int64, op operation,
+	move func(ctx context.Context, q *db.Queries, merchantID, accountID, amount int64) (db.Transfer, error),
+) {
+	req, err := parseTestMoneyRequest(r)
+	if err != nil {
+		sendFailure(w, "create "+string(op), err)
+		return
+	}
+	s.moveOnce(w, r, merchantID, op, req.IdempotencyKey, req,
+		func(ctx context.Context, q *db.Queries) (db.Transfer, error) {
+			return move(ctx, q, merchantID, req.AccountID, req.Amount)
 		})
 }
 
