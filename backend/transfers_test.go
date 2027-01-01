@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -547,4 +548,90 @@ func TestTestMoney_RollsBack(t *testing.T) {
 			})
 		}
 	}
+}
+
+// getTransfer sends GET /transfers/{id}. caller is the merchant's name, as given to
+// createAccount, and "" sends no key.
+func getTransfer(caller, id string) *httptest.ResponseRecorder {
+	r := request{method: http.MethodGet, path: "/transfers/" + id}
+	if caller != "" {
+		r.apiKey = caller + "-key"
+	}
+	return send(r)
+}
+
+// checkTransfer reads a transfer, which must succeed, and compares it with want: the whole body
+// but created_at, which can't be written by hand.
+func checkTransfer(t *testing.T, caller, id, want string) {
+	t.Helper()
+	rec := getTransfer(caller, id)
+	checkStatus(t, rec, http.StatusOK)
+	got := decode[map[string]any](t, rec)
+	if created, _ := got["created_at"].(string); created == "" {
+		t.Errorf("no created_at in %s", rec.Body.String())
+	}
+	delete(got, "created_at")
+	// Marshalling sorts the keys, so want lists them in that order.
+	body, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(body) != want {
+		t.Errorf("%s reads transfer %s = %s, want %s", caller, id, body, want)
+	}
+}
+
+// TestGetTransfer checks that the merchant on either side of a transfer can read it, with both
+// ledger entries, and that nobody else can.
+func TestGetTransfer(t *testing.T) {
+	resetDB(t) // the funding account is 1, Alice's 2 and Bob's 3
+	alice := createAccount(t, "Alice")
+	bob := createAccount(t, "Bob")
+	createAccount(t, "Carol")
+	seed(t, alice.ID, 500)
+	checkStatus(t, postTransfer("Alice", alice.ID, bob.ID, 200), http.StatusCreated)
+
+	const payment = `{"amount":200,"entries":[{"account_id":2,"amount":-200},{"account_id":3,"amount":200}],` +
+		`"from_account_id":2,"id":2,"to_account_id":3,"type":"transfer"}`
+	checkTransfer(t, "Alice", "2", payment)
+	checkTransfer(t, "Bob", "2", payment)
+	// The funding account has no owner, so a deposit is read by the side that received it.
+	checkTransfer(t, "Alice", "1", `{"amount":500,"entries":[{"account_id":1,"amount":-500},{"account_id":2,"amount":500}],`+
+		`"from_account_id":1,"id":1,"to_account_id":2,"type":"deposit"}`)
+
+	for _, tc := range []struct {
+		name, caller, id string
+		wantStatus       int
+		wantError        string
+	}{
+		{"neither side", "Carol", "2", http.StatusForbidden, "transfer belongs to another merchant"},
+		{"neither side of a deposit", "Bob", "1", http.StatusForbidden, "transfer belongs to another merchant"},
+		{"unknown transfer", "Alice", "999", http.StatusNotFound, "transfer 999 not found"},
+		{"not a number", "Alice", "abc", http.StatusBadRequest, "invalid ID"},
+		{"zero", "Alice", "0", http.StatusBadRequest, "invalid ID"},
+		{"no key", "", "2", http.StatusUnauthorized, "missing or invalid API key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := getTransfer(tc.caller, tc.id)
+
+			checkStatus(t, rec, tc.wantStatus)
+			if got := errorMessage(t, rec); got != tc.wantError {
+				t.Errorf("error = %q, want %q", got, tc.wantError)
+			}
+		})
+	}
+}
+
+// TestGetTransfer_FromSideFirst stores the receiving entry first, for the account with the lower
+// ID, so neither the table's order nor an index's puts the sending side first.
+func TestGetTransfer_FromSideFirst(t *testing.T) {
+	resetDB(t) // the funding account is 1, Alice's 2 and Bob's 3
+	createAccount(t, "Alice")
+	createAccount(t, "Bob")
+	exec(t, "INSERT INTO transfers (from_account_id, to_account_id, amount, type) VALUES (3, 2, 50, 'transfer')")
+	exec(t, "INSERT INTO entries (transfer_id, account_id, amount) VALUES (1, 2, 50)")
+	exec(t, "INSERT INTO entries (transfer_id, account_id, amount) VALUES (1, 3, -50)")
+
+	checkTransfer(t, "Alice", "1", `{"amount":50,"entries":[{"account_id":3,"amount":-50},{"account_id":2,"amount":50}],`+
+		`"from_account_id":3,"id":1,"to_account_id":2,"type":"transfer"}`)
 }

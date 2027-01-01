@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -40,6 +41,11 @@ func TestDatabaseFailure_Is500(t *testing.T) {
 		showAccounts = "ALTER TABLE accounts_hidden RENAME TO accounts"
 		hideResponse = "ALTER TABLE idempotency_keys RENAME COLUMN response_status TO status_hidden"
 		showResponse = "ALTER TABLE idempotency_keys RENAME COLUMN status_hidden TO response_status"
+
+		hideEntries   = "ALTER TABLE entries RENAME TO entries_hidden"
+		showEntries   = "ALTER TABLE entries_hidden RENAME TO entries"
+		hideTransfers = "ALTER TABLE transfers RENAME TO transfers_hidden"
+		showTransfers = "ALTER TABLE transfers_hidden RENAME TO transfers"
 	)
 
 	for _, tc := range []struct {
@@ -55,6 +61,18 @@ func TestDatabaseFailure_Is500(t *testing.T) {
 		}},
 		{"list accounts", hideAccounts, showAccounts, func() *httptest.ResponseRecorder {
 			return send(request{method: http.MethodGet, path: "/accounts", apiKey: "Alice-key"})
+		}},
+		{"list entries", hideEntries, showEntries, func() *httptest.ResponseRecorder {
+			return getEntries("Alice", alice.ID, "")
+		}},
+		{"read transfer", hideTransfers, showTransfers, func() *httptest.ResponseRecorder {
+			return getTransfer("Alice", "2")
+		}},
+		{"read transfer's accounts", hideAccounts, showAccounts, func() *httptest.ResponseRecorder {
+			return getTransfer("Alice", "2")
+		}},
+		{"read transfer's entries", hideEntries, showEntries, func() *httptest.ResponseRecorder {
+			return getTransfer("Alice", "2")
 		}},
 		{"lock accounts", hideAccounts, showAccounts, func() *httptest.ResponseRecorder {
 			return postTransfer("Alice", alice.ID, bob.ID, 10)
@@ -73,6 +91,48 @@ func TestDatabaseFailure_Is500(t *testing.T) {
 			// The exact body, because anything more could be the database's error.
 			if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"internal error"}`; got != want {
 				t.Errorf("body = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// TestParsePage checks both sides of each bound, and the values used when none are given.
+func TestParsePage(t *testing.T) {
+	const newest = 9223372036854775807 // the largest ID there can be
+
+	for _, tc := range []struct {
+		query     string
+		want      page
+		wantError string
+	}{
+		{query: "", want: page{limit: 50, before: newest}},
+		{query: "limit=1", want: page{limit: 1, before: newest}},
+		{query: "limit=100", want: page{limit: 100, before: newest}},
+		{query: "limit=", wantError: "limit must be from 1 to 100"},
+		{query: "limit=0", wantError: "limit must be from 1 to 100"},
+		{query: "limit=101", wantError: "limit must be from 1 to 100"},
+		// Would read as 1 if it were cut to 32 bits before the check.
+		{query: "limit=4294967297", wantError: "limit must be from 1 to 100"},
+		{query: "limit=abc", wantError: "limit must be from 1 to 100"},
+		{query: "before=1", want: page{limit: 50, before: 1}},
+		{query: "limit=2&before=7", want: page{limit: 2, before: 7}},
+		{query: "before=", wantError: "before must be a positive integer"},
+		{query: "before=0", wantError: "before must be a positive integer"},
+		{query: "before=-1", wantError: "before must be a positive integer"},
+		{query: "before=abc", wantError: "before must be a positive integer"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			got, err := parsePage(httptest.NewRequest(http.MethodGet, "/?"+tc.query, nil))
+
+			if tc.wantError == "" {
+				if err != nil || got != tc.want {
+					t.Errorf("parsePage = %+v, %v, want %+v", got, err, tc.want)
+				}
+				return
+			}
+			var client *clientError
+			if !errors.As(err, &client) || client.status != http.StatusBadRequest || client.msg != tc.wantError {
+				t.Errorf("error = %v, want a 400 saying %q", err, tc.wantError)
 			}
 		})
 	}

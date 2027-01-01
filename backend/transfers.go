@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jeffreylim24/equilio/backend/db"
 )
 
@@ -167,6 +169,64 @@ func (s *Server) createTestMoney(w http.ResponseWriter, r *http.Request, merchan
 		func(ctx context.Context, q *db.Queries) (db.Transfer, error) {
 			return move(ctx, q, merchantID, req.AccountID, req.Amount)
 		})
+}
+
+// transferWithEntries is the JSON body of GET /transfers/{id}: the transfer's own fields, and the
+// two ledger entries it wrote.
+type transferWithEntries struct {
+	db.Transfer
+	Entries []db.ListEntriesByTransferRow `json:"entries"`
+}
+
+// findOwnTransfer reads a transfer for a merchant that owns one of its two accounts. An unknown
+// transfer, or one between other merchants' accounts, is a *clientError.
+func findOwnTransfer(ctx context.Context, q *db.Queries, transferID, merchantID int64) (db.Transfer, error) {
+	transfer, err := q.GetTransferByID(ctx, transferID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return db.Transfer{}, &clientError{status: http.StatusNotFound, msg: fmt.Sprintf("transfer %d not found", transferID)}
+	}
+	if err != nil {
+		return db.Transfer{}, fmt.Errorf("get transfer: %w", err)
+	}
+
+	for _, accountID := range []int64{transfer.FromAccountID, transfer.ToAccountID} {
+		account, err := q.GetAccountByID(ctx, accountID)
+		if err != nil {
+			return db.Transfer{}, fmt.Errorf("get account: %w", err)
+		}
+		if isOwnedBy(account, merchantID) {
+			return transfer, nil
+		}
+	}
+	return db.Transfer{}, &clientError{status: http.StatusForbidden, msg: "transfer belongs to another merchant"}
+}
+
+// handleGetTransfer handles GET /transfers/{id}. It returns 200 with the transfer and its ledger
+// entries, the sending side first, to the merchant on either side.
+//
+// Errors:
+//   - 400: id is not a positive integer
+//   - 401: missing or invalid API key
+//   - 403: both accounts belong to other merchants (or are the funding account)
+//   - 404: unknown transfer
+func (s *Server) handleGetTransfer(w http.ResponseWriter, r *http.Request, merchantID int64) {
+	transferID, err := parsePathID(r)
+	if err != nil {
+		sendFailure(w, "get transfer", err)
+		return
+	}
+	transfer, err := findOwnTransfer(r.Context(), s.queries, transferID, merchantID)
+	if err != nil {
+		sendFailure(w, "get transfer", err)
+		return
+	}
+	entries, err := s.queries.ListEntriesByTransfer(r.Context(), transferID)
+	if err != nil {
+		sendInternalError(w, "list transfer's entries", err)
+		return
+	}
+
+	sendJSON(w, http.StatusOK, transferWithEntries{Transfer: transfer, Entries: entries})
 }
 
 // moveOnce runs move at most once per idempotency key, in one transaction with the key and the

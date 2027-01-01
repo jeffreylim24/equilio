@@ -9,6 +9,9 @@ CREATE TABLE entries (
   CONSTRAINT one_entry_per_transaction  UNIQUE (transfer_id, account_id)
 );
 
+-- One account's history, newest first, a page at a time.
+CREATE INDEX entries_by_account ON entries (account_id, id);
+
 CREATE TRIGGER entries_append_only
   BEFORE UPDATE OR DELETE ON entries
   FOR EACH STATEMENT

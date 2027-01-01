@@ -24,7 +24,8 @@ Each guarantee has a test on real Postgres that fails when the protection is rem
 | A key can't pass one kind of request off as another | The key is saved with its operation: transfer, deposit or withdrawal | A deposit's key and body sent as a withdrawal, and the other way round: `422`, and nothing moves |
 | A failed transfer, deposit or withdrawal leaves nothing behind | Balances, transfer and ledger entries are written in one transaction | The last write is forced to fail: everything is rolled back |
 | Money isn't created or lost unnoticed | Double-entry ledger in integer cents, append-only through database triggers, checked by a reconciler | Damage planted in the ledger is reported exactly |
-| Merchants can only spend and see their own money | API keys, stored only as SHA-256 hashes, and an ownership check | Another merchant's account, or the internal funding account: `403` |
+| Merchants can only spend and see their own money | API keys, stored only as SHA-256 hashes, and an ownership check | Another merchant's account, its history, a transfer between two other merchants, or the internal funding account: `403` |
+| New payments don't shift the pages of a history | Each page starts below an entry ID, not after a count of rows | A deposit made between two pages: the next one neither repeats nor skips an entry |
 | A merchant can't have more than 100 accounts, however fast they ask | The merchant's row is locked while the accounts are counted and the new one is inserted | 50 requests at once with room for one more: one succeeds, 49 get `409` |
 | No webhook is lost when the server crashes | Transactional outbox: the event is saved in the same transaction as the money. Unfinished deliveries are picked up again when their lease runs out | The real server is ended with `kill -9` five times while 200 payments come in: the merchant ends up with exactly those 200 |
 | No webhook is lost when the merchant is down | Up to 23 attempts over about 3 days, with exponential backoff and jitter | The merchant is down for 60 seconds, then fails 30% of requests: every payment arrives |
@@ -134,6 +135,8 @@ Every request except sign-up needs an API key: `Authorization: Bearer <key>`. A 
 | `POST` | `/accounts` | `{"name": "..."}` | `201` with the account, owned by the caller | `400` invalid name, `409` you already have 100 accounts |
 | `GET` | `/accounts` | | `200` with `{"data": [...]}`: all your accounts, lowest ID first | |
 | `GET` | `/accounts/{id}` | | `200` with the account | `400` bad ID, `403` not yours, `404` not found |
+| `GET` | `/accounts/{id}/entries` | | `200` with `{"data": [...], "has_more": ...}`: the account's history, newest first | `400` bad ID or page, `403` not yours, `404` not found |
+| `GET` | `/transfers/{id}` | | `200` with the transfer and its two ledger `entries`, sending side first | `400` bad ID, `403` neither account is yours, `404` not found |
 | `POST` | `/transfers` | `{"from_account_id": 2, "to_account_id": 3, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your `from` account or sending to the funding account, `404` account not found, `409` insufficient balance, `422` key already used for a different request |
 | `POST` | `/test/deposits` | `{"account_id": 2, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your account, `404` account not found, `422` key already used for a different request |
 | `POST` | `/test/withdrawals` | `{"account_id": 2, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your account, `404` account not found, `409` insufficient balance, `422` key already used for a different request |
@@ -146,6 +149,18 @@ for a deposit can't be used for a withdrawal or a transfer. A refused request do
 You can send *to* any merchant's account, but only *from* your own.
 
 Names can be up to 200 characters. Amounts are integer cents (SGD).
+
+A history is a list of ledger entries, one for each movement in or out of the account. An entry has its own
+`id`, the `transfer_id`, the `type` of the movement, the `amount` (negative when money left the account),
+the `other_account_id` and `created_at`. It comes a page at a time:
+
+- `limit` sets the page size, from 1 to 100. The default is 50.
+- `before` takes an entry `id` and returns only older entries. Leave it out to start at the newest.
+- `has_more` says whether there are older entries. If it is `true`, ask again with `before` set to the `id`
+  of the last entry you got.
+
+Either merchant in a transfer can read it. A deposit or a withdrawal can be read by the merchant whose
+account it moved money into or out of.
 
 The two `/test` endpoints stand in for a bank: a deposit brings simulated money into one of your accounts,
 and a withdrawal takes it out again. One deposit or withdrawal can be at most 1,000,000 cents
@@ -205,7 +220,25 @@ curl -s localhost:8080/accounts -H "Authorization: Bearer $KEY"
 # {"data":[{"id":2,"name":"Savings","balance":700,"is_funding":false,"merchant_id":1},{"id":3,"name":"Spending","balance":200,"is_funding":false,"merchant_id":1}]}
 ```
 
-Run any of the three again with the same key and you get the same answer, and no more money moves.
+Read the history of Savings, here one entry to a page:
+
+```sh
+curl -s "localhost:8080/accounts/2/entries?limit=1" -H "Authorization: Bearer $KEY"
+# {"data":[{"id":3,"transfer_id":2,"type":"transfer","amount":-300,"other_account_id":3,"created_at":"..."}],"has_more":true}
+
+curl -s "localhost:8080/accounts/2/entries?limit=1&before=3" -H "Authorization: Bearer $KEY"
+# {"data":[{"id":2,"transfer_id":1,"type":"deposit","amount":1000,"other_account_id":1,"created_at":"..."}],"has_more":false}
+```
+
+And look at one transfer with both of its entries:
+
+```sh
+curl -s localhost:8080/transfers/2 -H "Authorization: Bearer $KEY"
+# {"id":2,"from_account_id":2,"to_account_id":3,"amount":300,"type":"transfer","created_at":"...","entries":[{"account_id":2,"amount":-300},{"account_id":3,"amount":300}]}
+```
+
+Run any of the three `POST` requests that moved money again with the same key: you get the same answer, and
+no more money moves.
 
 The IDs above are those of a new database. Account 1 is the internal funding account, which stands for the
 outside world: a deposit is a transfer from it and a withdrawal is a transfer to it, so the ledger always
@@ -261,10 +294,10 @@ equilio/
     │   # API: handles requests
     ├── routes.go                every endpoint
     ├── auth.go                  API key check, account ownership
-    ├── handlers.go              shared request and response helpers
-    ├── transfers.go             the transfer, test deposit and test withdrawal endpoints
+    ├── handlers.go              shared request and response helpers, paging
+    ├── transfers.go             the transfer, test deposit and test withdrawal endpoints; read a transfer
     ├── merchants.go             sign-up
-    ├── accounts.go              create (up to the limit), list and read accounts
+    ├── accounts.go              create (up to the limit), list and read accounts and their history
     ├── idempotency.go           claim a key, replay or save its response
     ├── money.go                 locking, moving money, saving events
     │
@@ -291,6 +324,7 @@ equilio/
 - [x] Idempotency keys
 - [x] Merchant API keys and account ownership
 - [x] Simulated deposits and withdrawals
+- [x] Account history, and a transfer with its ledger entries
 - [x] Transactional outbox, relay and webhook delivery worker
 - [x] Fake merchant receiver with failure knobs, and crash tests
 - [x] CI on every push
