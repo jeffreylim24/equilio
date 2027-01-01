@@ -1,0 +1,25 @@
+-- Active means not switched off.
+-- name: CountActiveWebhookEndpoints :one
+SELECT count(*) FROM webhook_endpoints
+WHERE merchant_id = @merchant_id AND disabled_at IS NULL;
+
+-- The columns are named, here and below, so that the secret is only ever returned on purpose.
+-- name: CreateWebhookEndpoint :one
+INSERT INTO webhook_endpoints (merchant_id, url, secret)
+VALUES (@merchant_id, @url, @secret)
+RETURNING id, url, secret, created_at;
+
+-- name: ListActiveWebhookEndpoints :many
+SELECT id, url, created_at FROM webhook_endpoints
+WHERE merchant_id = @merchant_id AND disabled_at IS NULL
+ORDER BY id;
+
+-- name: GetWebhookEndpointOwner :one
+SELECT merchant_id FROM webhook_endpoints
+WHERE id = @id;
+
+-- Changes nothing if the URL is already off, so the first time stays.
+-- name: DisableWebhookEndpoint :exec
+UPDATE webhook_endpoints
+SET disabled_at = now()
+WHERE id = @id AND disabled_at IS NULL;

@@ -3,7 +3,8 @@
 // background of the same process.
 //
 // It reads DATABASE_URL (required), PORT (default 8080) and DEV_MODE from the environment.
-// DEV_MODE=true lets webhooks go to private addresses, for local development only.
+// DEV_MODE=true lets merchants register http URLs and private addresses, and lets webhooks go there,
+// for local development only.
 package main
 
 import (
@@ -42,7 +43,7 @@ func main() {
 	go runRelay(context.Background(), pool)
 	go runWorkers(context.Background(), pool, newWebhookClient(cfg.devMode))
 
-	srv := &Server{queries: db.New(pool), pool: pool}
+	srv := &Server{queries: db.New(pool), pool: pool, devMode: cfg.devMode}
 
 	log.Printf("listening on %v", cfg.port)
 	log.Fatal(http.ListenAndServe(":"+cfg.port, srv.routes()))

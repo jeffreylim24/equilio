@@ -151,12 +151,18 @@ func blockCredits(t *testing.T) {
 // entries too.
 func failCommits(t *testing.T, table string) {
 	t.Helper()
+	failCommitsAfter(t, "INSERT", table)
+}
+
+// failCommitsAfter is failCommits for another kind of write, such as "UPDATE".
+func failCommitsAfter(t *testing.T, write, table string) {
+	t.Helper()
 	injectFault(t,
 		`CREATE FUNCTION test_fail_commit() RETURNS trigger LANGUAGE plpgsql
 		AS $$ BEGIN RAISE EXCEPTION 'commit blocked by test'; END $$`,
 		"DROP FUNCTION test_fail_commit CASCADE") // CASCADE drops the trigger below too
-	// INITIALLY DEFERRED moves the check from the INSERT to the COMMIT.
-	exec(t, `CREATE CONSTRAINT TRIGGER test_fail_commit AFTER INSERT ON `+table+`
+	// INITIALLY DEFERRED moves the check from the write to the COMMIT.
+	exec(t, `CREATE CONSTRAINT TRIGGER test_fail_commit AFTER `+write+` ON `+table+`
 		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_fail_commit()`)
 }
 
@@ -166,6 +172,7 @@ type request struct {
 	apiKey         string
 	idempotencyKey string
 	body           string
+	devMode        bool // the server's DEV_MODE
 }
 
 // send makes the API call through the real routes and returns the recorded response. It takes no
@@ -178,7 +185,7 @@ func send(r request) *httptest.ResponseRecorder {
 	if r.idempotencyKey != "" {
 		req.Header.Set("Idempotency-Key", r.idempotencyKey)
 	}
-	srv := &Server{queries: db.New(testPool), pool: testPool}
+	srv := &Server{queries: db.New(testPool), pool: testPool, devMode: r.devMode}
 	rec := httptest.NewRecorder()
 	srv.routes().ServeHTTP(rec, req)
 	return rec

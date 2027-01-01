@@ -76,7 +76,7 @@ func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client) (
 		return false, fmt.Errorf("record result of delivery %d (send error: %v): %w", delivery.ID, sendErr, err)
 	}
 	if rows == 0 {
-		log.Printf("worker: delivery %d was claimed by another worker before its result was recorded", delivery.ID)
+		log.Printf("worker: delivery %d was claimed by another worker, or its URL switched off, before its result was recorded", delivery.ID)
 	}
 	if sendErr != nil {
 		return true, fmt.Errorf("send delivery %d, attempt %d of %d: %w", delivery.ID, delivery.Attempts, maxAttempts, sendErr)
@@ -85,7 +85,8 @@ func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client) (
 }
 
 // recordResult marks a delivery as delivered, schedules a retry, or gives up after the last
-// attempt. It returns 0 if another worker has claimed the delivery since, and changes nothing.
+// attempt. It returns 0, and changes nothing, if another worker has claimed the delivery since or
+// its URL has been switched off.
 func recordResult(ctx context.Context, q *db.Queries, delivery db.ClaimNextDeliveryRow, sendErr error) (int64, error) {
 	if sendErr == nil {
 		return q.MarkDelivered(ctx, db.MarkDeliveredParams{ID: delivery.ID, LeaseID: delivery.LeaseID})
