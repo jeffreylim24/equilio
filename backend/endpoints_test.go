@@ -409,6 +409,7 @@ func TestDisableEndpoint_DuringSend(t *testing.T) {
 			}
 
 			checkStatuses(t, "canceled")
+			checkAttempts(t)
 			makeDue(t)
 			expireLeases(t)
 			checkNothingToClaim(t)

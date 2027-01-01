@@ -33,7 +33,9 @@ func TestDatabaseFailure_Is500(t *testing.T) {
 	resetDB(t)
 	alice := createAccount(t, "Alice")
 	bob := createAccount(t, "Bob")
+	addEndpoint(t, alice, "alice-shop")
 	seed(t, alice.ID, 100)
+	relayOne(t, true) // delivery 1
 	checkStatus(t, postTransferWithKey("Alice", "used-key", alice.ID, bob.ID, 10), http.StatusCreated)
 
 	const (
@@ -46,6 +48,11 @@ func TestDatabaseFailure_Is500(t *testing.T) {
 		showEntries   = "ALTER TABLE entries_hidden RENAME TO entries"
 		hideTransfers = "ALTER TABLE transfers RENAME TO transfers_hidden"
 		showTransfers = "ALTER TABLE transfers_hidden RENAME TO transfers"
+
+		hideDeliveries = "ALTER TABLE deliveries RENAME TO deliveries_hidden"
+		showDeliveries = "ALTER TABLE deliveries_hidden RENAME TO deliveries"
+		hideAttempts   = "ALTER TABLE delivery_attempts RENAME TO attempts_hidden"
+		showAttempts   = "ALTER TABLE attempts_hidden RENAME TO delivery_attempts"
 	)
 
 	for _, tc := range []struct {
@@ -73,6 +80,15 @@ func TestDatabaseFailure_Is500(t *testing.T) {
 		}},
 		{"read transfer's entries", hideEntries, showEntries, func() *httptest.ResponseRecorder {
 			return getTransfer("Alice", "2")
+		}},
+		{"list deliveries", hideDeliveries, showDeliveries, func() *httptest.ResponseRecorder {
+			return getDeliveries("Alice", "")
+		}},
+		{"read delivery", hideDeliveries, showDeliveries, func() *httptest.ResponseRecorder {
+			return getDelivery("Alice", "1")
+		}},
+		{"read delivery's attempts", hideAttempts, showAttempts, func() *httptest.ResponseRecorder {
+			return getDelivery("Alice", "1")
 		}},
 		{"lock accounts", hideAccounts, showAccounts, func() *httptest.ResponseRecorder {
 			return postTransfer("Alice", alice.ID, bob.ID, 10)

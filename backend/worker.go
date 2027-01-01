@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jeffreylim24/equilio/backend/db"
 )
@@ -49,7 +51,7 @@ func runWorkers(ctx context.Context, pool *pgxpool.Pool, client *http.Client) {
 	wg.Wait()
 }
 
-// deliverNext claims the next delivery that is due, sends it, and records the result. It returns
+// deliverNext claims the next delivery that is due, sends it, and records the attempt. It returns
 // false if none was due or the database failed.
 //
 // If sending fails it returns true and the error, with a retry scheduled unless that was the last
@@ -57,9 +59,7 @@ func runWorkers(ctx context.Context, pool *pgxpool.Pool, client *http.Client) {
 func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client) (bool, error) {
 	// No transaction around all this: it would hold a database connection for as long as the
 	// merchant's server takes to answer, and slow servers could use up the pool.
-	q := db.New(pool)
-
-	delivery, err := q.ClaimNextDelivery(ctx, leaseDuration.Seconds())
+	delivery, err := db.New(pool).ClaimNextDelivery(ctx, leaseDuration.Seconds())
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -67,8 +67,8 @@ func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client) (
 		return false, fmt.Errorf("claim next delivery: %w", err)
 	}
 
-	sendErr := sendWebhook(ctx, client, delivery)
-	rows, err := recordResult(ctx, q, delivery, sendErr)
+	status, sendErr := sendWebhook(ctx, client, delivery)
+	rows, err := recordResult(ctx, pool, delivery, status, sendErr)
 	if err != nil {
 		return false, fmt.Errorf("record result of delivery %d (send error: %v): %w", delivery.ID, sendErr, err)
 	}
@@ -81,10 +81,48 @@ func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client) (
 	return true, nil
 }
 
-// recordResult marks a delivery as delivered, schedules a retry, or gives up after the last
-// attempt. It returns 0, and changes nothing, if another worker has claimed the delivery since or
-// its URL has been switched off.
-func recordResult(ctx context.Context, q *db.Queries, delivery db.ClaimNextDeliveryRow, sendErr error) (int64, error) {
+// recordResult finishes an attempt: it moves the delivery on (see finishAttempt) and adds the attempt
+// to its history, both or neither. status is the merchant's answer, or 0 if there was none or its
+// status couldn't be read (see errBadRedirect). It returns 0, and writes nothing, if another worker
+// has claimed the delivery since or its URL has been switched off.
+func recordResult(ctx context.Context, pool *pgxpool.Pool, delivery db.ClaimNextDeliveryRow, status int, sendErr error) (int64, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	q := db.New(tx)
+
+	// This locks the delivery. Don't lock its URL here too: a claim locks the URL first, so the two
+	// could deadlock.
+	rows, err := finishAttempt(ctx, q, delivery, sendErr)
+	if err != nil {
+		return 0, fmt.Errorf("update delivery: %w", err)
+	}
+	if rows == 0 {
+		return 0, nil
+	}
+	attempt := db.CreateDeliveryAttemptParams{
+		DeliveryID: delivery.ID,
+		Attempt:    delivery.Attempts,
+		HttpStatus: pgtype.Int4{Int32: int32(status), Valid: status != 0},
+	}
+	if sendErr != nil {
+		attempt.Error = pgtype.Text{String: failureReason(status, sendErr), Valid: true}
+	}
+	if err := q.CreateDeliveryAttempt(ctx, attempt); err != nil {
+		return 0, fmt.Errorf("insert attempt: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit: %w", err)
+	}
+	return rows, nil
+}
+
+// finishAttempt marks a delivery as delivered, schedules a retry, or gives up after the last
+// attempt. It returns how many rows that changed: 0 if the delivery has lost this lease.
+func finishAttempt(ctx context.Context, q *db.Queries, delivery db.ClaimNextDeliveryRow, sendErr error) (int64, error) {
 	if sendErr == nil {
 		return q.MarkDelivered(ctx, db.MarkDeliveredParams{ID: delivery.ID, LeaseID: delivery.LeaseID})
 	}
@@ -96,6 +134,22 @@ func recordResult(ctx context.Context, q *db.Queries, delivery db.ClaimNextDeliv
 		LeaseID:     delivery.LeaseID,
 		WaitSeconds: withJitter(retryWait(delivery.Attempts)).Seconds(),
 	})
+}
+
+// failureReason sums up why a send failed, in one of the four texts that delivery_attempts allows.
+// Merchants can read it, and err's own text can name an address on our network.
+func failureReason(status int, err error) string {
+	var netErr net.Error
+	switch {
+	case errors.Is(err, errPrivateAddress):
+		return "address not allowed"
+	case errors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	case status != 0 || errors.Is(err, errBadRedirect):
+		return "bad status"
+	default:
+		return "connection failed"
+	}
 }
 
 // retryWait returns how long to wait after the given failed attempt, the first being 1. It
@@ -118,28 +172,33 @@ type webhookBody struct {
 	Data json.RawMessage `json:"data"`
 }
 
-// sendWebhook signs a delivery and POSTs it to the merchant's URL. Any answer other than a 2xx is an error.
-func sendWebhook(ctx context.Context, client *http.Client, delivery db.ClaimNextDeliveryRow) error {
+// errBadRedirect is an answer that Go reports as an error, without its status.
+var errBadRedirect = errors.New("merchant answered with a redirect that can't be parsed")
+
+// sendWebhook signs a delivery and POSTs it to the merchant's URL. It returns the status of the
+// answer, or 0 if there was none or its status couldn't be read (see errBadRedirect). Any answer
+// other than a 2xx is also an error.
+func sendWebhook(ctx context.Context, client *http.Client, delivery db.ClaimNextDeliveryRow) (int, error) {
 	body, err := json.Marshal(webhookBody{ID: delivery.EventID, Type: delivery.EventType, Data: delivery.Payload})
 	if err != nil {
-		return fmt.Errorf("marshal body: %w", err)
+		return 0, fmt.Errorf("marshal body: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, delivery.Url, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("build request: %w", withoutURL(err))
+		return 0, fmt.Errorf("build request: %w", withoutURL(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Equilio-Signature", signatureHeader(delivery.Secret, time.Now(), body))
 
 	res, err := client.Do(req)
 	if err != nil {
-		return withoutURL(err)
+		return 0, withoutURL(err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode > 299 {
-		return fmt.Errorf("merchant answered %s", res.Status)
+		return res.StatusCode, fmt.Errorf("merchant answered %s", res.Status)
 	}
-	return nil
+	return res.StatusCode, nil
 }
 
 // withoutURL returns the cause inside a *url.Error, whose own text has the whole URL. A webhook
@@ -152,7 +211,7 @@ func withoutURL(err error) error {
 	// Go puts the merchant's raw Location header in this text, and it may repeat the URL. The error
 	// has no type or value to match, only the text.
 	if strings.HasPrefix(urlErr.Err.Error(), "failed to parse Location header") {
-		return errors.New("merchant answered with a redirect that can't be parsed")
+		return errBadRedirect
 	}
 	return urlErr.Err
 }

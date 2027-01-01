@@ -22,5 +22,8 @@ CREATE UNIQUE INDEX one_send_per_endpoint ON deliveries (webhook_endpoint_id) WH
 -- the next one means reading past every delivery ever finished.
 CREATE INDEX deliveries_unfinished ON deliveries (webhook_endpoint_id, id) WHERE status IN ('pending', 'processing');
 
+-- For a merchant's list, which also shows the finished ones.
+CREATE INDEX deliveries_by_endpoint ON deliveries (webhook_endpoint_id, id);
+
 -- +goose Down
 DROP TABLE deliveries;
