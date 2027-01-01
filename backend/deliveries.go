@@ -88,30 +88,27 @@ type deliveryWithHistory struct {
 	AttemptHistory []db.ListDeliveryAttemptsRow `json:"attempt_history"`
 }
 
-// newDeliveryWithHistory copies the fields one by one, so that what GetDelivery reads for our own
-// use, like the merchant's ID, isn't shown.
-func newDeliveryWithHistory(delivery db.GetDeliveryRow, attempts []db.ListDeliveryAttemptsRow) deliveryWithHistory {
-	return deliveryWithHistory{
-		ListDeliveriesRow: db.ListDeliveriesRow{
-			ID:                delivery.ID,
-			EventID:           delivery.EventID,
-			EventType:         delivery.EventType,
-			WebhookEndpointID: delivery.WebhookEndpointID,
-			Url:               delivery.Url,
-			Status:            delivery.Status,
-			Attempts:          delivery.Attempts,
-			NextAttemptAt:     delivery.NextAttemptAt,
-			CreatedAt:         delivery.CreatedAt,
-		},
-		Event:          webhookBody{ID: delivery.EventID, Type: delivery.EventType, Data: delivery.Payload},
-		AttemptHistory: attempts,
+// listedDelivery returns the fields that a list shows. It copies them one by one, so that what
+// GetDelivery reads for our own use, like the merchant's ID, isn't shown.
+func listedDelivery(delivery db.GetDeliveryRow) db.ListDeliveriesRow {
+	return db.ListDeliveriesRow{
+		ID:                delivery.ID,
+		EventID:           delivery.EventID,
+		EventType:         delivery.EventType,
+		WebhookEndpointID: delivery.WebhookEndpointID,
+		Url:               delivery.Url,
+		Status:            delivery.Status,
+		Attempts:          delivery.Attempts,
+		NextAttemptAt:     delivery.NextAttemptAt,
+		CreatedAt:         delivery.CreatedAt,
 	}
 }
 
 // handleGetDelivery handles GET /deliveries/{id}. It returns 200 with the delivery, its event and
 // its attempt_history, first attempt first. An attempt's http_status is null if there was no answer, or
-// none that could be read, and its error is null if it succeeded. An attempt that a crash or a
-// switched-off URL cut short is counted in attempts but not listed.
+// none that could be read, and its error is null if it succeeded. An attempt whose result was never
+// saved, because of a crash, a database error or a switched-off URL, is counted in attempts but not
+// listed.
 //
 // Errors:
 //   - 400: id is not a positive integer
@@ -137,5 +134,94 @@ func (s *Server) handleGetDelivery(w http.ResponseWriter, r *http.Request, merch
 		return
 	}
 
-	sendJSON(w, http.StatusOK, newDeliveryWithHistory(delivery, attempts))
+	sendJSON(w, http.StatusOK, deliveryWithHistory{
+		ListDeliveriesRow: listedDelivery(delivery),
+		Event:             webhookBody{ID: delivery.EventID, Type: delivery.EventType, Data: delivery.Payload},
+		AttemptHistory:    attempts,
+	})
+}
+
+// resendDelivery makes a delivery to the given URL due now, and returns it as it then is. If the
+// URL is switched off, or the delivery is being sent or has been delivered, it changes nothing and
+// returns a *clientError.
+func (s *Server) resendDelivery(ctx context.Context, deliveryID, endpointID int64) (db.GetDeliveryRow, error) {
+	var none db.GetDeliveryRow
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return none, fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	qtx := s.queries.WithTx(tx)
+
+	// The URL before the delivery, the same order as a claim and switching off, so that none of them
+	// can deadlock. Without this lock the URL could be switched off after the check, and its cancel
+	// would miss a delivery that is still failed.
+	disabledAt, err := qtx.LockWebhookEndpoint(ctx, endpointID)
+	if err != nil {
+		return none, fmt.Errorf("lock webhook endpoint: %w", err)
+	}
+	if disabledAt.Valid {
+		return none, &clientError{status: http.StatusConflict, msg: "the delivery's webhook URL is switched off"}
+	}
+	// The update checks the status itself, so it can't change between the check and the update.
+	rows, err := qtx.ResendDelivery(ctx, deliveryID)
+	if err != nil {
+		return none, fmt.Errorf("update delivery: %w", err)
+	}
+	delivery, err := qtx.GetDelivery(ctx, deliveryID)
+	if err != nil {
+		return none, fmt.Errorf("get delivery: %w", err)
+	}
+	if rows == 0 {
+		return none, cannotResend(delivery.Status)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return none, fmt.Errorf("commit: %w", err)
+	}
+	return delivery, nil
+}
+
+// cannotResend returns the *clientError for a delivery that the update skipped. status was read just
+// after. If the worker finished in between with a failure, it is pending or failed by now, but it
+// was being sent when the update looked.
+func cannotResend(status string) error {
+	msg := "the delivery is being sent right now"
+	if status == "delivered" {
+		msg = "the delivery has already been delivered"
+	}
+	return &clientError{status: http.StatusConflict, msg: msg}
+}
+
+// handleResendDelivery handles POST /deliveries/{id}/resend. It makes a failed or pending delivery
+// due now and returns 202 with the delivery, in the same form as in a list. A worker sends it soon
+// after. attempts is not reset: one that had failed for good gets a single try more, and a pending
+// one continues its schedule if this try fails, unless it was the last.
+//
+// Errors:
+//   - 400: id is not a positive integer
+//   - 401: missing or invalid API key
+//   - 403: the delivery goes to another merchant's URL
+//   - 404: unknown delivery
+//   - 409: the delivery is being sent or has been delivered, or its URL is switched off
+func (s *Server) handleResendDelivery(w http.ResponseWriter, r *http.Request, merchantID int64) {
+	deliveryID, err := parsePathID(r)
+	if err != nil {
+		sendFailure(w, "resend delivery", err)
+		return
+	}
+	// Outside the transaction: a delivery's URL and owner never change, and another merchant must not
+	// be able to lock the URL.
+	delivery, err := findOwnDelivery(r.Context(), s.queries, deliveryID, merchantID)
+	if err != nil {
+		sendFailure(w, "resend delivery", err)
+		return
+	}
+	resent, err := s.resendDelivery(r.Context(), deliveryID, delivery.WebhookEndpointID)
+	if err != nil {
+		sendFailure(w, "resend delivery", err)
+		return
+	}
+
+	sendJSON(w, http.StatusAccepted, listedDelivery(resent))
 }

@@ -1,15 +1,22 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jeffreylim24/equilio/backend/db"
 )
 
 // shownDelivery is a delivery as the API shows it, with the keys written out by hand.
@@ -328,6 +335,321 @@ func TestGetDelivery_Refused(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkRefused(t, getDelivery(tc.caller, tc.id), tc.wantStatus, tc.wantError)
+		})
+	}
+}
+
+// postResend sends POST /deliveries/{id}/resend.
+func postResend(caller, id string) *httptest.ResponseRecorder {
+	return send(request{method: http.MethodPost, path: "/deliveries/" + id + "/resend", apiKey: caller + "-key"})
+}
+
+// deliveryRow returns every column of delivery 1, to check that nothing about it changed.
+func deliveryRow(t *testing.T) (row string) {
+	t.Helper()
+	if err := testPool.QueryRow(t.Context(), "SELECT deliveries::text FROM deliveries WHERE id = 1").Scan(&row); err != nil {
+		t.Fatalf("read delivery: %v", err)
+	}
+	return row
+}
+
+// The messages of a 409, which say why a delivery can't be resent.
+const (
+	urlIsOff         = "the delivery's webhook URL is switched off"
+	alreadyDelivered = "the delivery has already been delivered"
+	beingSent        = "the delivery is being sent right now"
+)
+
+// TestResend resends deliveries that wait an hour for their next attempt, or would if they hadn't
+// failed for good. Each must go out at once, and count on from the attempts it already had.
+func TestResend(t *testing.T) {
+	accept := func(http.ResponseWriter, *http.Request) {}
+	for _, tc := range []struct {
+		name         string
+		status       string
+		attempts     int
+		merchant     http.HandlerFunc
+		wantStatus   string // after the next send
+		wantAttempts string // recorded by it
+	}{
+		{"failed, and the merchant is still down", "failed", 23, answer500, "failed", "24 500 bad status"},
+		{"failed, and the merchant is back", "failed", 23, accept, "delivered", "24 200 null"},
+		{"waiting, and the merchant is still down", "pending", 2, answer500, "pending", "3 500 bad status"},
+		{"waiting, and the merchant is back", "pending", 2, accept, "delivered", "3 200 null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url := startMerchant(t, tc.merchant)
+			createDeliveries(t, url)
+			exec(t, "UPDATE deliveries SET status = $1, attempts = $2, next_attempt_at = now() + interval '1 hour'",
+				tc.status, tc.attempts)
+
+			rec := postResend("Alice", "1")
+
+			checkStatus(t, rec, http.StatusAccepted)
+			checkKeys(t, decode[map[string]any](t, rec), deliveryKeys...)
+			got := decode[shownDelivery](t, rec)
+			if got.NextAttemptAt == nil || time.Since(*got.NextAttemptAt).Abs() > time.Minute {
+				t.Errorf("next_attempt_at = %v, want about now", got.NextAttemptAt)
+			}
+			if got.CreatedAt.IsZero() {
+				t.Error("created_at is missing")
+			}
+			got.NextAttemptAt, got.CreatedAt = nil, time.Time{}
+			want := shownDelivery{ID: 1, EventID: 1, EventType: "deposit.created", WebhookEndpointID: 1, URL: url,
+				Status: "pending", Attempts: tc.attempts}
+			if got != want {
+				t.Errorf("delivery = %+v, want %+v", got, want)
+			}
+
+			deliverNext(t.Context(), testPool, testClient())
+			checkDeliveryStatus(t, tc.wantStatus)
+			checkAttempts(t, tc.wantAttempts)
+			checkNothingToClaim(t) // one more try, not a new series
+		})
+	}
+}
+
+// TestResend_Refused checks who can't resend what, and that a refusal changes nothing.
+func TestResend_Refused(t *testing.T) {
+	setStatus := func(status string) func(*testing.T) {
+		return func(t *testing.T) { exec(t, "UPDATE deliveries SET status = $1", status) }
+	}
+	switchOff := func(t *testing.T) { checkStatus(t, deleteEndpoint("Alice", 1), http.StatusNoContent) }
+
+	for _, tc := range []struct {
+		name       string
+		prepare    func(t *testing.T)
+		caller, id string
+		wantStatus int
+		wantError  string
+	}{
+		{"being sent", func(t *testing.T) { leaseDelivery(t, 1) }, "Alice", "1", http.StatusConflict, beingSent},
+		{"delivered", setStatus("delivered"), "Alice", "1", http.StatusConflict, alreadyDelivered},
+		{"canceled", func(t *testing.T) {
+			switchOff(t)
+			checkDeliveryStatus(t, "canceled")
+		}, "Alice", "1", http.StatusConflict, urlIsOff},
+		{"failed, and the URL is off", func(t *testing.T) {
+			setStatus("failed")(t)
+			switchOff(t)
+			checkDeliveryStatus(t, "failed")
+		}, "Alice", "1", http.StatusConflict, urlIsOff},
+		{"another merchant", setStatus("failed"), "Bob", "1", http.StatusForbidden, "delivery belongs to another merchant"},
+		{"unknown delivery", setStatus("failed"), "Alice", "999", http.StatusNotFound, "delivery 999 not found"},
+		{"not a number", setStatus("failed"), "Alice", "abc", http.StatusBadRequest, "invalid ID"},
+		{"no key", setStatus("failed"), "", "1", http.StatusUnauthorized, "missing or invalid API key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			createDeliveries(t, "alice-shop")
+			createAccount(t, "Bob")
+			tc.prepare(t)
+			before := deliveryRow(t)
+
+			checkRefused(t, postResend(tc.caller, tc.id), tc.wantStatus, tc.wantError)
+
+			if after := deliveryRow(t); after != before {
+				t.Errorf("delivery changed from %s to %s", before, after)
+			}
+		})
+	}
+}
+
+// TestCannotResend checks the message for each status that can be read after the update skipped a
+// delivery. A worker may have finished in between, so pending and failed are possible too.
+func TestCannotResend(t *testing.T) {
+	for _, tc := range []struct{ status, want string }{
+		{"processing", "the delivery is being sent right now"},
+		{"pending", "the delivery is being sent right now"},
+		{"failed", "the delivery is being sent right now"},
+		{"delivered", "the delivery has already been delivered"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			var refused *clientError
+			if err := cannotResend(tc.status); !errors.As(err, &refused) {
+				t.Fatalf("error = %v, want a *clientError", err)
+			}
+			if refused.status != http.StatusConflict || refused.msg != tc.want {
+				t.Errorf("got %d %q, want 409 %q", refused.status, refused.msg, tc.want)
+			}
+		})
+	}
+}
+
+// TestResend_AgainstWorker resends a delivery while a worker sends it, and has a second worker look
+// for it right after. Two outcomes are allowed: the resend is first (202) and one of the workers
+// then sends it, or a worker is first and the resend is refused, because the delivery is being sent
+// or has arrived. Either way the merchant gets it once.
+func TestResend_AgainstWorker(t *testing.T) {
+	var inProgress, requests atomic.Int32
+	url := startMerchant(t, func(http.ResponseWriter, *http.Request) {
+		if inProgress.Add(1) > 1 {
+			t.Error("the merchant is handling two requests at the same time")
+		}
+		requests.Add(1)
+		time.Sleep(10 * time.Millisecond) // long enough for the second worker to get here, if it can
+		inProgress.Add(-1)
+	})
+
+	for round := range 20 {
+		createDeliveries(t, url)
+		requests.Store(0)
+
+		var resent *httptest.ResponseRecorder
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			// The resend reads a few things before it takes its lock. Starting a little later each
+			// round lets both of them be first at times.
+			time.Sleep(time.Duration(round) * 200 * time.Microsecond)
+			deliverNext(t.Context(), testPool, testClient())
+		})
+		wg.Go(func() {
+			resent = postResend("Alice", "1")
+			deliverNext(t.Context(), testPool, testClient())
+		})
+		wg.Wait()
+
+		if resent.Code != http.StatusAccepted {
+			checkStatus(t, resent, http.StatusConflict)
+			if msg := errorMessage(t, resent); msg != beingSent && msg != alreadyDelivered {
+				t.Errorf("round %d: error = %q, want %q or %q", round, msg, beingSent, alreadyDelivered)
+			}
+		}
+		makeDue(t)
+		deliverNext(t.Context(), testPool, testClient())
+		checkDeliveryStatus(t, "delivered")
+		if n := requests.Load(); n != 1 {
+			t.Errorf("round %d: the merchant got %d requests, want 1", round, n)
+		}
+	}
+}
+
+// TestResend_ClickedTwice resends a failed delivery 10 times at once. All are accepted, but
+// together they are worth one send.
+func TestResend_ClickedTwice(t *testing.T) {
+	createDeliveries(t, startMerchant(t, answer500))
+	exec(t, "UPDATE deliveries SET status = 'failed', attempts = 23")
+
+	recs := sendAtOnce(10, func(int) *httptest.ResponseRecorder { return postResend("Alice", "1") })
+
+	if got := countStatuses(recs); got[http.StatusAccepted] != 10 {
+		t.Errorf("statuses = %v, want 10 times 202", got)
+	}
+	deliverNext(t.Context(), testPool, testClient())
+	checkDeliveryStatus(t, "failed")
+	checkAttempts(t, "24 500 bad status")
+	checkNothingToClaim(t)
+}
+
+// TestResend_AgainstDisable resends a failed delivery while its URL is being switched off. It may be
+// resent first and then canceled, or refused and stay failed, but never wait to be sent to a URL
+// that is off.
+func TestResend_AgainstDisable(t *testing.T) {
+	for range 20 {
+		createDeliveries(t, "alice-shop")
+		exec(t, "UPDATE deliveries SET status = 'failed'")
+
+		var resent, disabled *httptest.ResponseRecorder
+		var wg sync.WaitGroup
+		wg.Go(func() { resent = postResend("Alice", "1") })
+		wg.Go(func() { disabled = deleteEndpoint("Alice", 1) })
+		wg.Wait()
+
+		checkStatus(t, disabled, http.StatusNoContent)
+		if resent.Code == http.StatusAccepted {
+			checkDeliveryStatus(t, "canceled")
+		} else {
+			checkRefused(t, resent, http.StatusConflict, urlIsOff)
+			checkDeliveryStatus(t, "failed")
+		}
+	}
+}
+
+// TestResend_DisableInBetween stops one of the two halfway and starts the other, in both orders. The
+// second must wait for the first, and then see what it did.
+func TestResend_DisableInBetween(t *testing.T) {
+	// The transaction is for whatever has to hold up the first of the two.
+	setup := func(t *testing.T) pgx.Tx {
+		t.Helper()
+		createDeliveries(t, "alice-shop")
+		exec(t, "UPDATE deliveries SET status = 'failed'")
+		tx, err := testPool.Begin(t.Context())
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		t.Cleanup(func() { tx.Rollback(context.Background()) }) // does nothing after a commit
+		return tx
+	}
+
+	t.Run("the resend is first", func(t *testing.T) {
+		blocker := setup(t)
+		// Stops the resend at its UPDATE, when it has already checked that the URL is on.
+		if _, err := blocker.Exec(t.Context(), "SELECT 1 FROM deliveries WHERE id = 1 FOR UPDATE"); err != nil {
+			t.Fatalf("lock delivery: %v", err)
+		}
+		resent := make(chan *httptest.ResponseRecorder, 1)
+		go func() { resent <- postResend("Alice", "1") }()
+		waitFor(t, waitingOnLock("UPDATE deliveries"), 1)
+
+		disabled := make(chan *httptest.ResponseRecorder, 1)
+		go func() { disabled <- deleteEndpoint("Alice", 1) }()
+		waitFor(t, waitingOnLock("UPDATE webhook_endpoints"), 1)
+		if err := blocker.Commit(t.Context()); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+
+		checkStatus(t, <-resent, http.StatusAccepted)
+		checkStatus(t, <-disabled, http.StatusNoContent)
+		checkDeliveryStatus(t, "canceled")
+	})
+
+	t.Run("switching off is first", func(t *testing.T) {
+		disabling := setup(t)
+		if err := db.New(disabling).DisableWebhookEndpoint(t.Context(), 1); err != nil {
+			t.Fatalf("disable: %v", err)
+		}
+		resent := make(chan *httptest.ResponseRecorder, 1)
+		go func() { resent <- postResend("Alice", "1") }()
+		waitFor(t, waitingOnLock("FOR SHARE"), 1)
+		if err := disabling.Commit(t.Context()); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+
+		checkRefused(t, <-resent, http.StatusConflict, urlIsOff)
+		checkDeliveryStatus(t, "failed")
+	})
+}
+
+// TestResend_Fails breaks each write of a resend, and the read of its URL. The delivery must stay as it was.
+func TestResend_Fails(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault func(t *testing.T)
+	}{
+		{"reading the URL fails", func(t *testing.T) {
+			injectFault(t,
+				"ALTER TABLE webhook_endpoints RENAME COLUMN disabled_at TO disabled_hidden",
+				"ALTER TABLE webhook_endpoints RENAME COLUMN disabled_hidden TO disabled_at")
+		}},
+		{"the update fails", func(t *testing.T) {
+			injectFault(t,
+				"ALTER TABLE deliveries ADD CONSTRAINT test_block_resend CHECK (status <> 'pending')",
+				"ALTER TABLE deliveries DROP CONSTRAINT test_block_resend")
+		}},
+		{"commit fails", func(t *testing.T) { failCommitsAfter(t, "UPDATE", "deliveries") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			createDeliveries(t, "alice-shop") // a deposit of 500 to Alice's account, number 2
+			exec(t, "UPDATE deliveries SET status = 'failed', attempts = 23")
+			before := deliveryRow(t)
+			tc.fault(t)
+
+			checkRefused(t, postResend("Alice", "1"), http.StatusInternalServerError, "internal error")
+
+			if after := deliveryRow(t); after != before {
+				t.Errorf("delivery changed from %s to %s", before, after)
+			}
+			checkBalances(t, map[int64]int64{2: 500})
+			checkLedgerClean(t)
 		})
 	}
 }

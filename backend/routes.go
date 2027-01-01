@@ -16,6 +16,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("DELETE /webhook-endpoints/{id}", s.requireMerchant(s.handleDisableEndpoint))
 	mux.HandleFunc("GET /deliveries", s.requireMerchant(s.handleListDeliveries))
 	mux.HandleFunc("GET /deliveries/{id}", s.requireMerchant(s.handleGetDelivery))
+	mux.HandleFunc("POST /deliveries/{id}/resend", s.requireMerchant(s.handleResendDelivery))
 	mux.HandleFunc("GET /transfers/{id}", s.requireMerchant(s.handleGetTransfer))
 	mux.HandleFunc("POST /transfers", s.requireMerchant(s.handleCreateTransfer))
 	// "test" because the money is simulated: no bank is involved.

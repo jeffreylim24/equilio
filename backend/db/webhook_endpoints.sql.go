@@ -111,3 +111,19 @@ func (q *Queries) ListActiveWebhookEndpoints(ctx context.Context, merchantID int
 	}
 	return items, nil
 }
+
+const lockWebhookEndpoint = `-- name: LockWebhookEndpoint :one
+SELECT disabled_at FROM webhook_endpoints
+WHERE id = $1
+FOR SHARE
+`
+
+// FOR SHARE keeps the URL from being switched off, and workers from claiming its deliveries, until
+// the transaction ends. If the URL is being switched off already, this waits, and then returns the
+// new disabled_at.
+func (q *Queries) LockWebhookEndpoint(ctx context.Context, id int64) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, lockWebhookEndpoint, id)
+	var disabled_at pgtype.Timestamptz
+	err := row.Scan(&disabled_at)
+	return disabled_at, err
+}

@@ -24,14 +24,17 @@ Each guarantee has a test on real Postgres that fails when the protection is rem
 | A key can't pass one kind of request off as another | The key is saved with its operation: transfer, deposit or withdrawal | A deposit's key and body sent as a withdrawal, and the other way round: `422`, and nothing moves |
 | A failed transfer, deposit or withdrawal leaves nothing behind | Balances, transfer and ledger entries are written in one transaction | The last write is forced to fail: everything is rolled back |
 | Money isn't created or lost unnoticed | Double-entry ledger in integer cents, append-only through database triggers, checked by a reconciler | Damage planted in the ledger is reported exactly |
-| Merchants can only spend and see their own money | API keys, stored only as SHA-256 hashes, and an ownership check | Another merchant's account, its history, a transfer between two other merchants, or the internal funding account: `403` |
-| New payments don't shift the pages of a history | Each page starts below an entry ID, not after a count of rows | A deposit made between two pages: the next one neither repeats nor skips an entry |
+| Merchants can only spend and see their own money | API keys, stored only as SHA-256 hashes, and an ownership check | Another merchant's account, its history, a webhook to their URL, a transfer between two other merchants, or the internal funding account: `403` |
+| New payments don't shift the pages of a history or of a list of deliveries | Each page starts below an ID, not after a count of rows | A deposit made between two pages: the next one neither repeats nor skips anything |
 | A merchant can't have more than 100 accounts, however fast they ask | The merchant's row is locked while the accounts are counted and the new one is inserted | 50 requests at once with room for one more: one succeeds, 49 get `409` |
 | No webhook is lost when the server crashes | Transactional outbox: the event is saved in the same transaction as the money. Unfinished deliveries are picked up again when their lease runs out | The real server is ended with `kill -9` five times while 200 payments come in: the merchant ends up with exactly those 200 |
 | No webhook is lost when the merchant is down | Up to 23 attempts over about 3 days, with exponential backoff and jitter | The merchant is down for 60 seconds, then fails 30% of requests: every payment arrives |
 | A slow merchant doesn't hold up the others | One send at a time per URL, and no database connection held while waiting for an answer | A merchant that never answers has more deliveries queued than there are workers: the next merchant still gets theirs |
 | Many slow URLs can't block the others | Each URL gets its turn: the one tried longest ago goes next, and a new URL starts at the back | 12 URLs that never answer, more than there are workers, have 360 deliveries queued: the next merchant gets theirs without waiting for those |
 | A URL that is switched off gets nothing new | The URL's row is locked while its deliveries are made, claimed or canceled | Switched off while the relay is making a delivery, in both orders, and while a webhook is being sent: nothing is left to send |
+| The history of a webhook agrees with its status | An attempt and what it did to the delivery are written in one transaction | Each of the two writes is forced to fail: the other one isn't kept either |
+| Resending a webhook that is being sent doesn't send it twice | One `UPDATE` checks the status and changes it, and skips a delivery that is being sent | Resent at the same moment as a worker takes it, 20 times with different timing: the merchant gets it once each time |
+| A webhook can't be resent to a URL that is switched off | The URL's row is locked while it is checked and the delivery is changed | Resent while the URL is being switched off, in both orders: nothing is left to send |
 | A merchant can't have more than 3 webhook URLs, however fast they ask | The merchant's row is locked while the URLs are counted and the new one is inserted | 50 requests at once with room for one more: one succeeds, 49 get `409` |
 | Webhooks can't be used to reach a private network | The IP address is checked on every connection, after the name is looked up. Redirects are not followed | A hostname that points to this machine, and a redirect to a server on it: neither server gets a request |
 | Merchants can tell our webhooks from forged ones | HMAC-SHA256 signature over the time and the body, with one secret per URL | Forged, altered and old messages are refused by a merchant that checks them independently |
@@ -149,6 +152,9 @@ Every request except sign-up needs an API key: `Authorization: Bearer <key>`. A 
 | `POST` | `/webhook-endpoints` | `{"url": "https://..."}` | `201` with the URL's `id` and its signing `secret` | `400` [URL not accepted](#registering-a-url), `409` you already have this URL, or 3 URLs |
 | `GET` | `/webhook-endpoints` | | `200` with `{"data": [...]}`: your active URLs, lowest ID first, without their secrets | |
 | `DELETE` | `/webhook-endpoints/{id}` | | `204`: the URL is switched off, also if it already was | `400` bad ID, `403` not yours, `404` not found |
+| `GET` | `/deliveries` | | `200` with `{"data": [...], "has_more": ...}`: the [deliveries](#deliveries) to your URLs, newest first | `400` bad status or page |
+| `GET` | `/deliveries/{id}` | | `200` with the delivery, its `event` and its `attempt_history` | `400` bad ID, `403` not to your URL, `404` not found |
+| `POST` | `/deliveries/{id}/resend` | | `202` with the delivery, which is [due now](#resending) | `400` bad ID, `403` not to your URL, `404` not found, `409` being sent, already delivered, or the URL is switched off |
 | `POST` | `/transfers` | `{"from_account_id": 2, "to_account_id": 3, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your `from` account or sending to the funding account, `404` account not found, `409` insufficient balance, `422` key already used for a different request |
 | `POST` | `/test/deposits` | `{"account_id": 2, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your account, `404` account not found, `422` key already used for a different request |
 | `POST` | `/test/withdrawals` | `{"account_id": 2, "amount": 500}` | `201` with the transfer | `400` bad input, `403` not your account, `404` account not found, `409` insufficient balance, `422` key already used for a different request |
@@ -295,6 +301,44 @@ curl -s localhost:8080/webhook-endpoints -H "Authorization: Bearer $KEY"
 # {"data":[]}
 ```
 
+Now see what happens to a merchant that is down. Stop the receiver with Ctrl+C, so that nothing listens on its
+port, and register the URL again. Then make a deposit:
+
+```sh
+curl -s -X POST localhost:8080/webhook-endpoints \
+  -H "Authorization: Bearer $KEY" -d '{"url": "http://127.0.0.1:9000/webhooks"}'
+# {"id":2,"url":"http://127.0.0.1:9000/webhooks","secret":"whsec_...","created_at":"..."}
+
+curl -s -X POST localhost:8080/test/deposits \
+  -H "Authorization: Bearer $KEY" -H "Idempotency-Key: deposit-3" \
+  -d '{"account_id": 2, "amount": 200}'
+# {"id":5,"from_account_id":1,"to_account_id":2,"amount":200,"type":"deposit","created_at":"..."}
+```
+
+About two seconds later, the newest delivery has failed once and waits for its next attempt:
+
+```sh
+curl -s "localhost:8080/deliveries?limit=1" -H "Authorization: Bearer $KEY"
+# {"data":[{"id":2,"event_id":5,"event_type":"deposit.created","webhook_endpoint_id":2,"url":"http://127.0.0.1:9000/webhooks","status":"pending","attempts":1,"next_attempt_at":"...","created_at":"..."}],"has_more":true}
+```
+
+Start the receiver again in the second terminal, and resend the delivery instead of waiting:
+
+```sh
+curl -s -X POST localhost:8080/deliveries/2/resend -H "Authorization: Bearer $KEY"
+# {"id":2,"event_id":5,"event_type":"deposit.created","webhook_endpoint_id":2,"url":"http://127.0.0.1:9000/webhooks","status":"pending","attempts":1,"next_attempt_at":"...","created_at":"..."}
+```
+
+Within about a second the receiver prints the message, and the delivery shows both attempts:
+
+```sh
+curl -s localhost:8080/deliveries/2 -H "Authorization: Bearer $KEY"
+# {"id":2,"event_id":5,"event_type":"deposit.created","webhook_endpoint_id":2,"url":"http://127.0.0.1:9000/webhooks","status":"delivered","attempts":2,"next_attempt_at":null,"created_at":"...","event":{"id":5,"type":"deposit.created","data":{"id":5,"type":"deposit","amount":200,"created_at":"...","to_account_id":2,"from_account_id":1}},"attempt_history":[{"attempt":1,"finished_at":"...","http_status":null,"error":"connection failed"},{"attempt":2,"finished_at":"...","http_status":204,"error":null}]}
+```
+
+The server also retries by itself, the first time after 10 to 15 seconds. So you may see more attempts than
+here, or a `409` because the webhook has already arrived.
+
 Run any of the `POST` requests that moved money again with the same key: you get the same answer, and
 no more money moves.
 
@@ -329,7 +373,8 @@ To receive them safely, a merchant should:
 4. Answer with any `2xx`, also for a repeat. Any other answer, a redirect, or no answer within 10 seconds
    counts as a failure and is retried.
 
-Events can arrive out of order. After the last attempt a delivery is marked `failed` and kept.
+Events can arrive out of order. After the last attempt a delivery is marked `failed` and kept, and the merchant
+can [resend](#resending) it.
 
 ### Registering a URL
 
@@ -350,7 +395,58 @@ and is retried.
 Switching a URL off with `DELETE /webhook-endpoints/{id}` cancels everything it hasn't received yet. A message
 that is being sent at that moment may still arrive. Registering the URL again doesn't bring back what was canceled.
 
-Known limits for now:
+### Deliveries
+
+A delivery is one event on its way to one URL. `GET /deliveries` lists those to your URLs, also the ones you
+switched off. Each has:
+
+| Field | |
+| --- | --- |
+| `id` | The delivery's own ID |
+| `event_id`, `event_type` | The event. Its ID is the `id` in the message your server gets |
+| `webhook_endpoint_id`, `url` | Where it goes |
+| `status` | `pending`: waiting to be sent, `processing`: being sent, `delivered`, `failed`: given up after the last attempt, `canceled`: its URL was switched off first |
+| `attempts` | How many times sending was started |
+| `next_attempt_at` | When it is due, or `null` if it isn't `pending` |
+| `created_at` | |
+
+The list is paged with `limit` and `before`, like an account's history, where `before` takes a delivery `id`.
+`?status=failed` shows only the failed ones, and the other statuses work the same way.
+
+`GET /deliveries/{id}` adds the `event`, as your server receives it, and the `attempt_history`, first attempt
+first. An attempt has its number (`attempt`), `finished_at`, the `http_status` your server answered with (`null`
+if there was no answer, or none that could be read) and an `error`, which is `null` if it succeeded:
+
+| `error` | |
+| --- | --- |
+| `timeout` | No answer within 10 seconds |
+| `connection failed` | Your server couldn't be reached, or closed the connection without an answer |
+| `address not allowed` | The hostname points to a private address |
+| `bad status` | The answer was not a `2xx` |
+
+These are fixed texts, because the real error can name an address on the network the server runs in. What your
+server wrote in its answer isn't kept.
+
+If a number is missing from the history, the result of that attempt was never saved: the server crashed, the
+database failed, or the URL was switched off during the send. So nothing is shown for it.
+
+### Resending
+
+`POST /deliveries/{id}/resend` makes a delivery due now, for example when your server works again and you don't
+want to wait for the next attempt. What it does depends on the status:
+
+| Status | Result |
+| --- | --- |
+| `failed` | `202`: it gets one more try. If that fails too, it is `failed` again, and you can resend it again |
+| `pending` | `202`: it is due now instead of at `next_attempt_at`. If it fails, the normal waits between attempts continue, unless it was the last of the 23 attempts: a resend uses one up |
+| `processing` | `409`: it is being sent right now. If the server crashed or couldn't save the result, this lasts about 30 seconds, and then the server sends it again by itself |
+| `delivered` | `409`: your server has accepted it |
+| `canceled`, or any other if the URL is switched off | `409` |
+
+`attempts` isn't reset, so the history keeps counting. Resending several times before it is sent still sends it
+once. The message has the same event `id` as before, so a merchant that did save it the first time can ignore it.
+
+### Known limits for now
 
 - 10 or more URLs that don't answer can keep all 10 workers busy. Every other URL still gets its turn, but only
   one webhook per round, and a round can take 10 seconds or more.
@@ -376,13 +472,14 @@ equilio/
     ├── merchants.go             sign-up
     ├── accounts.go              create (up to the limit), list and read accounts and their history
     ├── endpoints.go             register, list and switch off webhook URLs
+    ├── deliveries.go            list, read and resend deliveries
     ├── idempotency.go           claim a key, replay or save its response
     ├── money.go                 locking, moving money, saving events
     │
     │   # Webhooks: run in the background
     ├── loop.go                  the loop that the relay and the workers run in
     ├── relay.go                 turns each event into one delivery per URL
-    ├── worker.go                claims, sends and retries deliveries
+    ├── worker.go                claims, sends and retries deliveries, and records each attempt
     ├── webhookclient.go         the HTTP client for merchants' servers; refuses private addresses
     ├── signature.go             signs each webhook
     │
@@ -407,6 +504,7 @@ equilio/
 - [x] Transactional outbox, relay and webhook delivery worker
 - [x] Fake merchant receiver with failure knobs, and crash tests
 - [x] Webhook URLs that merchants register themselves and that take turns; no webhooks to private addresses
+- [x] A history of every webhook attempt, and resending
 - [x] CI on every push
 - [x] Chaos run with measured results
 - [ ] Dashboard, deploy

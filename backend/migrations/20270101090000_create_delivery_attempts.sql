@@ -1,6 +1,6 @@
 -- +goose Up
--- One row per attempt whose result was recorded. An attempt that a crash cut short, or whose URL was
--- switched off during the send, has none, so the numbers can have gaps.
+-- One row per attempt whose result was recorded. An attempt has none if the server crashed, saving the
+-- result failed, or the URL was switched off during the send, so the numbers can have gaps.
 CREATE TABLE delivery_attempts (
   delivery_id   BIGINT NOT NULL REFERENCES deliveries(id),
   attempt       INT NOT NULL,

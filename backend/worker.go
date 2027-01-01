@@ -76,7 +76,7 @@ func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client) (
 		log.Printf("worker: delivery %d was claimed by another worker, or its URL switched off, before its result was recorded", delivery.ID)
 	}
 	if sendErr != nil {
-		return true, fmt.Errorf("send delivery %d, attempt %d of %d: %w", delivery.ID, delivery.Attempts, maxAttempts, sendErr)
+		return true, fmt.Errorf("send delivery %d, attempt %d: %w", delivery.ID, delivery.Attempts, sendErr)
 	}
 	return true, nil
 }
