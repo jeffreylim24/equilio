@@ -17,7 +17,8 @@ func newAPIKey() string {
 // is shown: only its hash is stored.
 //
 // Errors:
-//   - 400: malformed JSON, or a name that is blank, over 200 characters or contains a null character
+//   - 400: malformed JSON, text after the JSON, or a name that is blank, over 200 characters or contains a null character
+//   - 413: body over 64 KB
 func (s *Server) handleCreateMerchant(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name string `json:"name"`

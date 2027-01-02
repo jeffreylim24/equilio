@@ -2,10 +2,14 @@ package main
 
 import "net/http"
 
+// maxBodyBytes is plenty: the longest field is a webhook URL, of at most 2,048 bytes.
+const maxBodyBytes = 64 << 10
+
 // routes returns the HTTP handler with every endpoint registered. main serves it, and
 // tests call it too, so they go through the same method and path matching as production.
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("POST /merchants", s.handleCreateMerchant) // sign-up: the caller has no key yet
 	mux.HandleFunc("POST /accounts", s.requireMerchant(s.handleCreateAccount))
 	mux.HandleFunc("GET /accounts", s.requireMerchant(s.handleListAccounts))
@@ -22,5 +26,6 @@ func (s *Server) routes() http.Handler {
 	// "test" because the money is simulated: no bank is involved.
 	mux.HandleFunc("POST /test/deposits", s.requireMerchant(s.handleCreateTestDeposit))
 	mux.HandleFunc("POST /test/withdrawals", s.requireMerchant(s.handleCreateTestWithdrawal))
-	return mux
+	// Around all of them, so that a new endpoint can't forget the limit.
+	return http.MaxBytesHandler(mux, maxBodyBytes)
 }

@@ -1,12 +1,17 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jeffreylim24/equilio/backend/db"
 )
 
 // TestSendJSON reads the header as the client received it: one set after WriteHeader would
@@ -152,4 +157,108 @@ func TestParsePage(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDecodeBody_Limits sends bodies through the real routes, where the size limit is set. 65,536
+// bytes is 64 KB.
+func TestDecodeBody_Limits(t *testing.T) {
+	resetDB(t)
+	createMerchant(t, "Alice", "Alice-key")
+	spaces := func(n int) string { return strings.Repeat(" ", n) }
+	const body = `{"name":"a"}` // 12 bytes
+
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"largest, spaces inside", `{` + spaces(65_536-12) + `"name":"a"}`, http.StatusCreated},
+		{"too large, spaces inside", `{` + spaces(65_537-12) + `"name":"a"}`, http.StatusRequestEntityTooLarge},
+		{"largest, spaces after", body + spaces(65_536-12), http.StatusCreated},
+		{"too large, spaces after", body + spaces(65_537-12), http.StatusRequestEntityTooLarge},
+		{"spaces and a newline after", body + "  \n", http.StatusCreated},
+		{"text after", body + " x", http.StatusBadRequest},
+		{"second object after", body + "{}", http.StatusBadRequest},
+		{"bracket after", body + "]", http.StatusBadRequest},
+		{"cut short", `{"name":"a"`, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := send(request{method: http.MethodPost, path: "/accounts", apiKey: "Alice-key", body: tc.body})
+			checkStatus(t, rec, tc.status)
+		})
+	}
+
+	for _, path := range []string{"/merchants", "/accounts", "/webhook-endpoints", "/transfers", "/test/deposits", "/test/withdrawals"} {
+		t.Run("too large for "+path, func(t *testing.T) {
+			rec := send(request{method: http.MethodPost, path: path, apiKey: "Alice-key", idempotencyKey: "k", body: spaces(65_537)})
+			checkStatus(t, rec, http.StatusRequestEntityTooLarge)
+			if got, want := errorMessage(t, rec), "body must be at most 65536 bytes"; got != want {
+				t.Errorf("error = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// getHealth sends GET /healthz, without a key, to a server that uses pool.
+func getHealth(t *testing.T, pool *pgxpool.Pool) *httptest.ResponseRecorder {
+	t.Helper()
+	// Longer than the handler's own timeout, so that a handler without one fails instead of hanging.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	srv := &Server{queries: db.New(pool), pool: pool}
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/healthz", nil))
+	return rec
+}
+
+// checkUnavailable checks for the exact 503, because anything more could be the database's error.
+func checkUnavailable(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	checkStatus(t, rec, http.StatusServiceUnavailable)
+	if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"database unavailable"}`; got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+}
+
+func TestHealthz(t *testing.T) {
+	rec := getHealth(t, testPool)
+	checkStatus(t, rec, http.StatusOK)
+	if got, want := strings.TrimSpace(rec.Body.String()), `{"status":"ok"}`; got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+
+	closed := newSmallPool(t)
+	closed.Close()
+	checkUnavailable(t, getHealth(t, closed))
+}
+
+// TestHealthz_DatabaseHangs uses up the pool, so that the ping waits like it does for a database
+// that doesn't answer.
+func TestHealthz_DatabaseHangs(t *testing.T) {
+	pool := newSmallPool(t)
+	conn, err := pool.Acquire(t.Context())
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer conn.Release()
+
+	start := time.Now()
+	rec := getHealth(t, pool)
+
+	checkUnavailable(t, rec)
+	if took := time.Since(start); took > 4*time.Second {
+		t.Errorf("answered after %v, want about 2 s", took)
+	}
+}
+
+// newSmallPool returns a pool of one connection to the test database.
+func newSmallPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	cfg := testPool.Config()
+	cfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("create pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
 }

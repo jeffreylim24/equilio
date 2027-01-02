@@ -104,11 +104,12 @@ func parseTestMoneyRequest(r *http.Request) (testMoneyRequest, error) {
 // use the same one.
 //
 // Errors:
-//   - 400: bad input, or a key that is missing, too long or not valid UTF-8
+//   - 400: bad input (also text after the JSON), or a key that is missing, too long or not valid UTF-8
 //   - 401: missing or invalid API key
 //   - 403: from account belongs to another merchant, or to account is the funding account
 //   - 404: unknown account
 //   - 409: insufficient balance
+//   - 413: body over 64 KB
 //   - 422: key already used for a different request
 func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, merchantID int64) {
 	req, err := parseTransferRequest(r)
@@ -129,10 +130,11 @@ func (s *Server) handleCreateTransfer(w http.ResponseWriter, r *http.Request, me
 // The Idempotency-Key header works as it does for POST /transfers.
 //
 // Errors:
-//   - 400: bad input, an amount over maxTestAmount, or a key that is missing, too long or not valid UTF-8
+//   - 400: bad input (also text after the JSON), an amount over maxTestAmount, or a key that is missing, too long or not valid UTF-8
 //   - 401: missing or invalid API key
 //   - 403: account belongs to another merchant, or is the funding account
 //   - 404: unknown account
+//   - 413: body over 64 KB
 //   - 422: key already used for a different request
 func (s *Server) handleCreateTestDeposit(w http.ResponseWriter, r *http.Request, merchantID int64) {
 	s.createTestMoney(w, r, merchantID, opDeposit, deposit)
@@ -145,11 +147,12 @@ func (s *Server) handleCreateTestDeposit(w http.ResponseWriter, r *http.Request,
 // The Idempotency-Key header works as it does for POST /transfers.
 //
 // Errors:
-//   - 400: bad input, an amount over maxTestAmount, or a key that is missing, too long or not valid UTF-8
+//   - 400: bad input (also text after the JSON), an amount over maxTestAmount, or a key that is missing, too long or not valid UTF-8
 //   - 401: missing or invalid API key
 //   - 403: account belongs to another merchant, or is the funding account
 //   - 404: unknown account
 //   - 409: insufficient balance
+//   - 413: body over 64 KB
 //   - 422: key already used for a different request
 func (s *Server) handleCreateTestWithdrawal(w http.ResponseWriter, r *http.Request, merchantID int64) {
 	s.createTestMoney(w, r, merchantID, opWithdrawal, withdraw)

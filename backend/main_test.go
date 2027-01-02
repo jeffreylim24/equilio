@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -108,4 +109,26 @@ func resetDB(t *testing.T) (fundingID int64) {
 		t.Fatalf("create funding account: %v", err)
 	}
 	return fundingID
+}
+
+// TestOpenPool checks that the pool's size is ours. The URL asks for another size, because pgx's
+// default is also 10 on a machine with 10 CPUs.
+func TestOpenPool(t *testing.T) {
+	dbURL, err := url.Parse(os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("parse TEST_DATABASE_URL: %v", err)
+	}
+	query := dbURL.Query()
+	query.Set("pool_max_conns", "3")
+	dbURL.RawQuery = query.Encode()
+
+	pool, err := openPool(t.Context(), dbURL.String())
+	if err != nil {
+		t.Fatalf("openPool: %v", err)
+	}
+	defer pool.Close()
+
+	if got := pool.Config().MaxConns; got != 10 {
+		t.Errorf("MaxConns = %d, want 10", got)
+	}
 }

@@ -2,10 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log"
+	"time"
 
 	"github.com/jeffreylim24/equilio/backend/db"
 )
+
+// reconcileInterval is how often the running server checks its ledger.
+const reconcileInterval = time.Hour
 
 // Report lists every place where the ledger does not add up. A clean ledger has no
 // unbalanced transfers, no balance mismatches, no transfers without entries and a total of 0.
@@ -52,4 +58,24 @@ func reconcile(ctx context.Context, q *db.Queries) (Report, error) {
 		return Report{}, fmt.Errorf("get ledger total: %w", err)
 	}
 	return r, nil
+}
+
+// logReconciliation checks the ledger and logs the result: clean, what is wrong, or that it could
+// not be checked.
+func logReconciliation(ctx context.Context, q *db.Queries) {
+	report, err := reconcile(ctx, q)
+	if err != nil {
+		log.Printf("ledger not checked: %v", err)
+		return
+	}
+	if report.Clean() {
+		log.Print("ledger clean")
+		return
+	}
+	details, err := json.Marshal(report)
+	if err != nil {
+		log.Printf("LEDGER PROBLEM: encode report: %v", err)
+		return
+	}
+	log.Printf("LEDGER PROBLEM: %s", details)
 }

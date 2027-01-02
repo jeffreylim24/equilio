@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -164,4 +165,35 @@ func TestReconcile_QueryFails(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLogReconciliation checks that the log tells three results apart: a clean ledger, a wrong one,
+// and a check that couldn't run.
+func TestLogReconciliation(t *testing.T) {
+	resetDB(t)
+	alice := createAccount(t, "Alice")
+	seed(t, alice.ID, 100)
+	check := func(t *testing.T, q *db.Queries, want string) {
+		t.Helper()
+		logged := captureLog(t)
+		logReconciliation(t.Context(), q)
+		// Without the date and time in front.
+		if got := strings.TrimSpace(logged.String()); !strings.HasSuffix(got, " "+want) {
+			t.Errorf("log = %q, want %q", got, want)
+		}
+	}
+
+	t.Run("clean", func(t *testing.T) {
+		check(t, db.New(testPool), "ledger clean")
+	})
+	t.Run("check fails", func(t *testing.T) {
+		check(t, db.New(failingDB{DBTX: testPool, query: "GetLedgerTotal"}),
+			"ledger not checked: get ledger total: context canceled")
+	})
+	t.Run("damaged", func(t *testing.T) {
+		exec(t, "UPDATE accounts SET balance = 125 WHERE id = $1", alice.ID)
+		check(t, db.New(testPool), fmt.Sprintf(`LEDGER PROBLEM: {"unbalanced_transfers":[],`+
+			`"balance_mismatches":[{"account_id":%d,"balance":125,"entries_total":100}],`+
+			`"transfers_without_entries":[],"ledger_total":0}`, alice.ID))
+	})
 }

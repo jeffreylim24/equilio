@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -164,6 +166,16 @@ func failCommitsAfter(t *testing.T, write, table string) {
 	// INITIALLY DEFERRED moves the check from the write to the COMMIT.
 	exec(t, `CREATE CONSTRAINT TRIGGER test_fail_commit AFTER `+write+` ON `+table+`
 		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_fail_commit()`)
+}
+
+// captureLog collects what is logged until the test ends. Read it only once nothing logs any more.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	return &logged
 }
 
 // request is one API call. An empty apiKey or idempotencyKey means that header is not sent.
