@@ -229,14 +229,22 @@ func sendWebhook(ctx context.Context, client *http.Client, delivery db.ClaimNext
 
 	res, err := client.Do(req)
 	if err != nil {
-		return 0, withoutURL(err)
+		return 0, loggableError{withoutURL(err)}
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode > 299 {
-		return res.StatusCode, fmt.Errorf("merchant answered %s", res.Status)
+		return res.StatusCode, fmt.Errorf("merchant answered %d", res.StatusCode) // res.Status has text of the merchant's
 	}
 	return res.StatusCode, nil
 }
+
+// loggableError is an error whose text can repeat what a merchant's server sent, such as the names in its
+// certificate. It quotes that text and cuts it short, so that no server can fill our log or write a line of
+// its own into it.
+type loggableError struct{ cause error }
+
+func (e loggableError) Error() string { return fmt.Sprintf("%.200q", e.cause.Error()) }
+func (e loggableError) Unwrap() error { return e.cause }
 
 // withoutURL returns the cause inside a *url.Error, whose own text has the whole URL. A webhook
 // URL's path or query can hold the merchant's secret, which must stay out of our logs.
