@@ -14,7 +14,8 @@ and clients retry, and that tests prove it.
 
 ## What it guarantees
 
-Each guarantee has a test on real Postgres that fails when the protection is removed.
+Each guarantee has a test that fails when the protection is removed. The tests run on real Postgres wherever the
+database is involved.
 
 | Guarantee | How | Proved by |
 | --- | --- | --- |
@@ -23,20 +24,23 @@ Each guarantee has a test on real Postgres that fails when the protection is rem
 | A retry never pays twice | Idempotency keys, unique per merchant and saved in the same transaction as the transfer | The same request 50 times at once: one transfer, and all 50 get the same response |
 | A key can't pass one kind of request off as another | The key is saved with its operation: transfer, deposit or withdrawal | A deposit's key and body sent as a withdrawal, and the other way round: `422`, and nothing moves |
 | A failed transfer, deposit or withdrawal leaves nothing behind | Balances, transfer and ledger entries are written in one transaction | The last write is forced to fail: everything is rolled back |
-| Money isn't created or lost unnoticed | Double-entry ledger in integer cents, append-only through database triggers, checked by a reconciler | Damage planted in the ledger is reported exactly |
+| Money isn't created or lost unnoticed | Double-entry ledger in integer cents, append-only through database triggers, checked by a reconciler when the server starts and every hour | Damage planted in the ledger is reported exactly |
 | Merchants can only spend and see their own money | API keys, stored only as SHA-256 hashes, and an ownership check | Another merchant's account, its history, a webhook to their URL, a transfer between two other merchants, or the internal funding account: `403` |
 | New payments don't shift the pages of a history or of a list of deliveries | Each page starts below an ID, not after a count of rows | A deposit made between two pages: the next one neither repeats nor skips anything |
 | A merchant can't have more than 100 accounts, however fast they ask | The merchant's row is locked while the accounts are counted and the new one is inserted | 50 requests at once with room for one more: one succeeds, 49 get `409` |
 | No webhook is lost when the server crashes | Transactional outbox: the event is saved in the same transaction as the money. Unfinished deliveries are picked up again when their lease runs out | The real server is ended with `kill -9` five times while 200 payments come in: the merchant ends up with exactly those 200 |
 | No webhook is lost when the merchant is down | Up to 23 attempts over about 3 days, with exponential backoff and jitter | The merchant is down for 60 seconds, then fails 30% of requests: every payment arrives |
 | A slow merchant doesn't hold up the others | One send at a time per URL, and no database connection held while waiting for an answer | A merchant that never answers has more deliveries queued than there are workers: the next merchant still gets theirs |
-| Many slow URLs can't block the others | Each URL gets its turn: the one tried longest ago goes next, and a new URL starts at the back | 12 URLs that never answer, more than there are workers, have 360 deliveries queued: the next merchant gets theirs without waiting for those |
+| However many URLs are slow, every other one gets its turn | The URL tried longest ago goes next, and a new one starts at the back | 12 URLs that never answer, more than there are workers, have 360 deliveries queued: the next merchant gets theirs without waiting for those |
+| URLs known to be slow keep at most 3 of the 10 workers busy | A URL that took over a second to answer counts as slow for 10 minutes, and 7 workers skip it. 4 of those also skip URLs registered in the last 10 minutes | 12 URLs that never answer count as slow and have deliveries queued: 50 webhooks to another URL, or 20 to a new one, all arrive within 5 seconds |
 | A URL that is switched off gets nothing new | The URL's row is locked while its deliveries are made, claimed or canceled | Switched off while the relay is making a delivery, in both orders, and while a webhook is being sent: nothing is left to send |
 | The history of a webhook agrees with its status | An attempt and what it did to the delivery are written in one transaction | Each of the two writes is forced to fail: the other one isn't kept either |
 | Resending a webhook that is being sent doesn't send it twice | One `UPDATE` checks the status and changes it, and skips a delivery that is being sent | Resent at the same moment as a worker takes it, 20 times with different timing: the merchant gets it once each time |
 | A webhook can't be resent to a URL that is switched off | The URL's row is locked while it is checked and the delivery is changed | Resent while the URL is being switched off, in both orders: nothing is left to send |
 | A merchant can't have more than 3 webhook URLs, however fast they ask | The merchant's row is locked while the URLs are counted and the new one is inserted | 50 requests at once with room for one more: one succeeds, 49 get `409` |
 | Webhooks can't be used to reach a private network | The IP address is checked on every connection, after the name is looked up. Redirects are not followed | A hostname that points to this machine, and a redirect to a server on it: neither server gets a request |
+| Requests at the same moment can't get past the [limits](#limits) per address, per merchant and per day | Each is counted in memory, behind a lock | The counters themselves, without requests or a database, are asked 2,200 times at once for two clients: exactly 40 each pass the limit per address, and 1,000 each the daily one |
+| Stopping the server doesn't cut a payment short | On `SIGTERM` or Ctrl+C it accepts nothing new and finishes the open requests, for up to 35 seconds | Stopped in the middle of a transfer: the client still gets its `201`, and the money has moved |
 | Merchants can tell our webhooks from forged ones | HMAC-SHA256 signature over the time and the body, with one secret per URL | Forged, altered and old messages are refused by a merchant that checks them independently |
 
 Webhooks are delivered **at least once**, not exactly once: if a merchant's answer is lost, there is no
@@ -45,31 +49,38 @@ merchants can ignore repeats.
 
 ## Chaos run
 
-One test does everything at once. For two and a half minutes, 20 clients pay each other at random
-between 10 merchants, as fast as they get answers. Meanwhile:
+One test does everything at once, through the public API. It signs up 10 merchants, each with an account, a
+webhook URL and a deposit. Then, for two and a half minutes, 20 clients make payments as fast as they get
+answers: 9 in 10 are transfers between two random merchants, and 1 in 10 is a withdrawal. Meanwhile:
 
 - the server is ended with `kill -9` and restarted, three times
 - every merchant goes down for 60 seconds, and then fails 30% of requests for another 60
 - clients lose 1 answer in 100 and retry with the same idempotency key
 
 Once every webhook has been dealt with, three separate records have to agree: what the clients were told, what
-the database holds, and what the merchants saved. The reconciler has to be clean too.
+the database holds, and what the merchants saved. The balances have to be what the clients' payments add up to,
+and the reconciler has to be clean too.
 
 | Result | |
 | --- | --- |
-| Transfers made | 115,059 |
-| Transfers lost, wrong, or unknown to the client | 0 |
-| Retries of a payment that had already been made | 912, none paid twice |
-| Webhooks saved by merchants | 230,128 of 230,128, with 3,895 repeats ignored |
-| Slowest webhook | 4 min 22 s after the payment, because of the outage and the waits between retries |
+| Payments made | 130,031 |
+| Payments lost, wrong, or unknown to the client | 0 |
+| Retries of a payment that had already been made | 1,035, none paid twice |
+| Webhooks saved by merchants | 243,923 of 243,923, with 5,239 repeats ignored |
+| Slowest webhook | 4 min 15 s after the payment, because of the outage and the waits between retries |
 
 | Speed | Calm (first 30 s) | Chaos (next 2 min) |
 | --- | --- | --- |
-| Transfers per second | 967 | 717 |
-| p95 response time of `POST /transfers` | 27.9 ms | 33.1 ms |
+| Payments per second | 864 | 868 |
+| p95 response time of `POST /transfers` | 33.1 ms | 27.1 ms |
 
 Measured on an Apple M5 laptop (10 cores, 24 GB) that ran the clients, the server, the merchants and
 Postgres 17 in Docker. Requests that got no answer are left out of the response times.
+
+The run differs from production. The server has `DEV_MODE=true`, because the merchants' webhook URLs are `http` on
+the same machine. That also switches the [limits](#limits) on requests off: with them, all the clients together
+would get 20 requests a second, because they share one address. And the webhook URLs are made to look 10 minutes
+old, because 4 of the 10 workers skip newer ones.
 
 The test was checked by breaking the code on purpose: without idempotency keys, or with a worker that
 marks failed webhooks as delivered, it fails. To run it yourself, see [Tests](#tests).
@@ -77,6 +88,7 @@ marks failed webhooks as delivered, it fails. To run it yourself, see [Tests](#t
 ## Stack
 
 - **Go**, standard library `net/http` routing
+- [golang.org/x/time/rate](https://pkg.go.dev/golang.org/x/time/rate) for the limits on requests
 - **PostgreSQL 17** via [pgx](https://github.com/jackc/pgx), with
   [sqlc](https://sqlc.dev) generating type-safe Go from hand-written SQL (no ORM)
 - [goose](https://github.com/pressly/goose) for migrations
@@ -109,10 +121,30 @@ goose up
 go run .
 ```
 
+The server reads these from its environment:
+
+| Variable | |
+| --- | --- |
+| `DATABASE_URL` | Required |
+| `PORT` | 8080 if it isn't set |
+| `DEV_MODE` | `true` for local development only, see below |
+| `CLIENT_IP_HEADER` | The header in which a proxy in front of the server puts the client's address, such as `Fly-Client-IP`. The [limits](#limits) per address need it |
+
 `.env` sets `DEV_MODE=true`. It lets webhook URLs use `http`, any port and private addresses, so that a
-merchant's server can run on your own machine. Production must leave it out: with it, merchants could make the
-server send requests into its private network. Any value other than `true` stops the server from starting.
-If your `.env` is older than this setting, add the line yourself.
+merchant's server can run on your own machine. It also switches the limits on requests off. Production must
+leave it out: with it, merchants could make the server send requests into its private network. Any value other
+than `true` stops the server from starting. If your `.env` is older than this setting, add the line yourself.
+
+Set `CLIENT_IP_HEADER` only behind a proxy that overwrites what the client sent in that header, and puts one address
+in it. Otherwise anyone could pretend to be someone else. Behind a proxy without it, all clients share the proxy's
+address, and so one limit.
+
+Ctrl+C or `SIGTERM` stops the server. It accepts nothing new, finishes the open requests and exits, after 35
+seconds at most, so a hosting platform should wait longer than that before it kills the process. A second signal
+ends it at once. A webhook that was being sent is sent again after the next start, like after a crash.
+
+The server checks the ledger when it starts and then every hour, and logs `ledger clean`, or `LEDGER PROBLEM:` with
+what is wrong, or `ledger not checked:` with the error. Nothing but the log reports it.
 
 ## Tests
 
@@ -124,25 +156,33 @@ go test -count=1 -race ./...
 
 They use a separate database, `equilio_test`, which Docker Compose creates the first time it starts.
 
-Two tests are skipped by default because they take several minutes. The [chaos run](#chaos-run), which logs its
+Three tests are skipped by default because they are slow. The [chaos run](#chaos-run), which logs its
 numbers:
 
 ```sh
 CHAOS=1 go test -count=1 -timeout 20m -v -run TestChaos .
 ```
 
-And one that keeps a merchant down for 60 real seconds and waits out the real retry schedule:
+One that keeps a merchant down for 60 real seconds and waits out the real retry schedule:
 
 ```sh
 SLOW_TESTS=1 go test -count=1 -timeout 60m -v -run TestOutage_RealTime .
 ```
 
+And one that stops the server while a request never finishes, which takes 35 seconds:
+
+```sh
+SLOW_TESTS=1 go test -count=1 -v -run TestShutdown_GivesUp .
+```
+
 ## API
 
-Every request except sign-up needs an API key: `Authorization: Bearer <key>`. A missing or unknown key gets `401`.
+Every request except sign-up and `GET /healthz` needs an API key: `Authorization: Bearer <key>`. A missing or
+unknown key gets `401`. Any request but `GET /healthz` can also be refused by one of the [limits](#limits).
 
 | Method | Path | Body | Success | Errors |
 | --- | --- | --- | --- | --- |
+| `GET` | `/healthz` | | `200` with `{"status":"ok"}`, for a hosting platform | `503` the database doesn't answer within 2 seconds |
 | `POST` | `/merchants` | `{"name": "..."}` | `201` with the merchant and its `api_key` | `400` invalid name |
 | `POST` | `/accounts` | `{"name": "..."}` | `201` with the account, owned by the caller | `400` invalid name, `409` you already have 100 accounts |
 | `GET` | `/accounts` | | `200` with `{"data": [...]}`: all your accounts, lowest ID first | |
@@ -166,6 +206,8 @@ for a deposit can't be used for a withdrawal or a transfer. A refused request do
 
 You can send *to* any merchant's account, but only *from* your own.
 
+A body is one JSON value. Anything but spaces after it gets a `400`.
+
 Names can be up to 200 characters. Amounts are integer cents (SGD).
 
 A history is a list of ledger entries, one for each movement in or out of the account. An entry has its own
@@ -185,7 +227,42 @@ and a withdrawal takes it out again. One deposit or withdrawal can be at most 1,
 (10,000 SGD). All deposits come from one funding account, whose balance has to fit in 64 bits, so without a
 maximum a single huge deposit could block deposits for everyone.
 
+### Limits
+
+| What | Limit | Over it |
+| --- | --- | --- |
+| Size of a body | 64 KB | `413` |
+| Requests from one IP address | 20 a second, and up to 40 at once after a quiet time | `429` |
+| Sign-ups from one IP address | 5, and then one more every 12 minutes | `429` |
+| Requests by one merchant | 10 a second, and up to 20 at once after a quiet time | `429` |
+| `POST` and `DELETE` requests by one merchant | 1,000 a day, which starts at midnight UTC | `429` |
+| Size of the database | 4 GB, checked every minute | `503` for every `POST` |
+| Size of the database, for webhooks | 4.5 GB, checked every minute | Webhooks wait |
+
+A `429` has a `Retry-After` header: how many seconds to wait. Requests that fail count too, and so do repeats
+with the same idempotency key. IPv6 addresses are counted per /64 network, because one customer usually gets a whole
+one. A request must also arrive within 10 seconds, its headers within 5.
+
+At 4 GB, reading, switching a URL off and sending webhooks go on. Every attempt to send one adds a row, so at 4.5 GB
+the webhooks wait too, which leaves room for the rest. They go on by themselves within about a minute of there being
+room again: none are lost, but they arrive late. The server can't make that room itself, so the `503` has no
+`Retry-After`.
+
+What the limits don't do:
+
+- They don't stop someone with many IP addresses: each address has its own limits, and can sign up more merchants.
+- So someone determined can fill the database, and then nobody can `POST` until its owner makes room.
+- They don't check who owns a URL. Someone can register a site that isn't theirs, and we send it webhooks: one at a
+  time for each URL, but many merchants can register the same site.
+- The counts are kept in memory, so a restart starts them all again, and a second server would count for itself.
+- `GET /healthz` has none, although it asks the database each time.
+
+`DEV_MODE=true` switches every `429` off, but not the `413` and the `503`.
+
 ### Try it
+
+These steps work on the server from [Running locally](#running-locally), which is in dev mode. Without `DEV_MODE=true`,
+they work up to the webhook receiver: its `http` URL on your own machine is then refused with a `400`.
 
 Sign up to get an API key. The key is shown only this once, because only its hash is stored. If you
 lose it, sign up again.
@@ -371,7 +448,9 @@ To receive them safely, a merchant should:
 2. Refuse messages whose `t` is more than 5 minutes old, so that a captured one can't be replayed.
 3. Save the event unless its `id` has been seen before.
 4. Answer with any `2xx`, also for a repeat. Any other answer, a redirect, or no answer within 10 seconds
-   counts as a failure and is retried.
+   counts as a failure and is retried. So does an answer with more than 16 KB of headers. The body isn't used.
+
+Webhooks are sent over HTTP/1.1, so a server that speaks only HTTP/2 can't receive them.
 
 Events can arrive out of order. After the last attempt a delivery is marked `failed` and kept, and the merchant
 can [resend](#resending) it.
@@ -420,15 +499,15 @@ if there was no answer, or none that could be read) and an `error`, which is `nu
 | `error` | |
 | --- | --- |
 | `timeout` | No answer within 10 seconds |
-| `connection failed` | Your server couldn't be reached, or closed the connection without an answer |
+| `connection failed` | Your server couldn't be reached, closed the connection without an answer, or sent one we couldn't read, such as one with more than 16 KB of headers |
 | `address not allowed` | The hostname points to a private address |
 | `bad status` | The answer was not a `2xx` |
 
 These are fixed texts, because the real error can name an address on the network the server runs in. What your
 server wrote in its answer isn't kept.
 
-If a number is missing from the history, the result of that attempt was never saved: the server crashed, the
-database failed, or the URL was switched off during the send. So nothing is shown for it.
+If a number is missing from the history, the result of that attempt was never saved: the server was stopped or
+crashed, the database failed, or the URL was switched off during the send. So nothing is shown for it.
 
 ### Resending
 
@@ -439,7 +518,7 @@ want to wait for the next attempt. What it does depends on the status:
 | --- | --- |
 | `failed` | `202`: it gets one more try. If that fails too, it is `failed` again, and you can resend it again |
 | `pending` | `202`: it is due now instead of at `next_attempt_at`. If it fails, the normal waits between attempts continue, unless it was the last of the 23 attempts: a resend uses one up |
-| `processing` | `409`: it is being sent right now. If the server crashed or couldn't save the result, this lasts about 30 seconds, and then the server sends it again by itself |
+| `processing` | `409`: it is being sent right now. If the server was stopped, crashed or couldn't save the result, this lasts about 30 seconds, and then the server sends it again by itself |
 | `delivered` | `409`: your server has accepted it |
 | `canceled`, or any other if the URL is switched off | `409` |
 
@@ -448,8 +527,14 @@ once. The message has the same event `id` as before, so a merchant that did save
 
 ### Known limits for now
 
-- 10 or more URLs that don't answer can keep all 10 workers busy. Every other URL still gets its turn, but only
-  one webhook per round, and a round can take 10 seconds or more.
+- Slow URLs share 3 workers. With 3 or more that don't answer, each slow URL gets one webhook per round, and a round
+  can take 10 seconds or more.
+- A URL that stops answering counts as slow only after it has held a worker once, for up to 10 seconds. 10 that stop
+  together hold all 10 workers that long. Once 10 minutes pass without a slow send, a URL no longer counts as slow, and
+  can hold any worker once more.
+- So someone who keeps registering new URLs that never answer can hold up the webhooks to other new URLs. Someone with
+  enough URLs older than 10 minutes can hold up the webhooks to every URL. The limits slow this down but don't prevent
+  it. Calculated, not tested: about 60 merchants are enough for the first all day, and several hundred URLs for the second.
 - Signing secrets are stored in plain text, because signing needs the secret itself. Someone who can read
   the database could forge webhooks, but not move money.
 
@@ -461,13 +546,15 @@ equilio/
 ├── docker-compose.yml           Postgres 17 for local development and tests
 ├── docker/initdb/               creates the test database on first start
 └── backend/
-    ├── main.go                  DB pool; starts the server, relay and workers
+    ├── main.go                  DB pool; starts the server and everything in the background
     ├── config.go                reads the environment
+    ├── server.go                the HTTP server's timeouts, and stopping it cleanly
     │
     │   # API: handles requests
     ├── routes.go                every endpoint
     ├── auth.go                  API key check, account ownership
-    ├── handlers.go              shared request and response helpers, paging
+    ├── limits.go                limits on requests, daily writes and the database's size
+    ├── handlers.go              health check; shared request and response helpers, paging
     ├── transfers.go             the transfer, test deposit and test withdrawal endpoints; read a transfer
     ├── merchants.go             sign-up
     ├── accounts.go              create (up to the limit), list and read accounts and their history
@@ -477,13 +564,13 @@ equilio/
     ├── money.go                 locking, moving money, saving events
     │
     │   # Webhooks: run in the background
-    ├── loop.go                  the loop that the relay and the workers run in
+    ├── loop.go                  the loops that everything in the background runs in
     ├── relay.go                 turns each event into one delivery per URL
     ├── worker.go                claims, sends and retries deliveries, and records each attempt
     ├── webhookclient.go         the HTTP client for merchants' servers; refuses private addresses
     ├── signature.go             signs each webhook
     │
-    ├── reconcile.go             ledger checks
+    ├── reconcile.go             ledger checks, and logging their result
     ├── *_test.go                tests on real Postgres, next to the code they cover
     │
     │   # Database
@@ -505,7 +592,9 @@ equilio/
 - [x] Fake merchant receiver with failure knobs, and crash tests
 - [x] Webhook URLs that merchants register themselves and that take turns; no webhooks to private addresses
 - [x] A history of every webhook attempt, and resending
+- [x] Workers kept free for quick and new webhook URLs
 - [x] CI on every push
+- [x] Limits on requests, daily writes and the database's size; a health check and a clean shutdown
 - [x] Chaos run with measured results
 - [ ] Dashboard, deploy
 - [ ] Dedicated load test, and optimisations based on what it measures
