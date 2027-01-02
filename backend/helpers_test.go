@@ -355,10 +355,18 @@ func relayOne(t *testing.T, wantHandled bool) {
 // testClient returns a webhook client in dev mode, because the tests' servers are on this machine.
 func testClient() *http.Client { return newWebhookClient(true) }
 
-// runTestWorkers is runWorkers with testClient, in the form startLoop takes.
-func runTestWorkers(ctx context.Context, pool *pgxpool.Pool) { runWorkers(ctx, pool, testClient()) }
+// neverPaused is for a relay or workers that always go on.
+func neverPaused() bool { return false }
 
-// startLoop runs a background loop (runRelay or runTestWorkers) until the test ends, and checks that
+// runTestRelay is runRelay without pauses, in the form startLoop takes.
+func runTestRelay(ctx context.Context, pool *pgxpool.Pool) { runRelay(ctx, pool, neverPaused) }
+
+// runTestWorkers is runWorkers with testClient and without pauses, in the form startLoop takes.
+func runTestWorkers(ctx context.Context, pool *pgxpool.Pool) {
+	runWorkers(ctx, pool, testClient(), neverPaused)
+}
+
+// startLoop runs a background loop (such as runTestRelay) until the test ends, and checks that
 // it stops when told to.
 func startLoop(t *testing.T, run func(context.Context, *pgxpool.Pool)) {
 	t.Helper()

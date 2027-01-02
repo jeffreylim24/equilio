@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -17,9 +18,11 @@ import (
 const maxWritesPerDay = 1000
 
 const (
-	// maxDatabaseBytes leaves 1 GB of the hosted database's 5 GB for what goes on when POSTs are
-	// refused: the webhooks still to be sent, with a row for every attempt.
+	// The hosted database holds 5 GB. From maxDatabaseBytes on, every POST is refused, but the webhooks
+	// still to be sent keep adding to it, with a row for every attempt. From webhookPauseBytes on, those
+	// wait too. A database that is really full would also fail DELETEs, and perhaps reads.
 	maxDatabaseBytes     = 4 << 30
+	webhookPauseBytes    = 9 << 29 // 4.5 GB
 	databaseSizeInterval = time.Minute
 	databaseSizeTimeout  = 5 * time.Second
 )
@@ -253,9 +256,10 @@ func (c *dailyCounter) allow(merchantID int64, now time.Time) (ok bool, retryAft
 	return true, 0
 }
 
-// checkDatabaseSize sets s.databaseFull if the database holds limit bytes or more, and clears it
-// otherwise. If the size can't be read within databaseSizeTimeout, the last answer stays.
-func checkDatabaseSize(ctx context.Context, s *Server, limit int64) {
+// checkDatabaseSize sets s.databaseFull if the database holds fullAt bytes or more, and
+// s.webhooksPaused if it holds pauseAt or more, and clears them otherwise. If the size can't be read
+// within databaseSizeTimeout, the last answers stay.
+func checkDatabaseSize(ctx context.Context, s *Server, fullAt, pauseAt int64) {
 	// runEvery waits for this to return, so a query that hangs would end the checks for good.
 	ctx, cancel := context.WithTimeout(ctx, databaseSizeTimeout)
 	defer cancel()
@@ -264,13 +268,21 @@ func checkDatabaseSize(ctx context.Context, s *Server, limit int64) {
 		log.Printf("database size not checked: %v", err)
 		return
 	}
-	full := size >= limit
-	if wasFull := s.databaseFull.Swap(full); wasFull == full {
+
+	setFromSize(&s.databaseFull, size, fullAt, "DATABASE FULL, refusing every POST", "database no longer full")
+	setFromSize(&s.webhooksPaused, size, pauseAt, "WEBHOOKS PAUSED", "webhooks go on")
+}
+
+// setFromSize sets flag if size is at least limit and clears it otherwise. If that changes it, it logs
+// reached or below.
+func setFromSize(flag *atomic.Bool, size, limit int64, reached, below string) {
+	isReached := size >= limit
+	if wasReached := flag.Swap(isReached); wasReached == isReached {
 		return
 	}
-	if full {
-		log.Printf("DATABASE FULL: %d bytes, limit %d: refusing every POST", size, limit)
-	} else {
-		log.Printf("database no longer full: %d bytes, limit %d", size, limit)
+	msg := below
+	if isReached {
+		msg = reached
 	}
+	log.Printf("%s: %d bytes, limit %d", msg, size, limit)
 }

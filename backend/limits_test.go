@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -390,8 +391,9 @@ func fakeDatabaseSize(t *testing.T, bytes int64) (databaseURL string) {
 
 // TestCheckDatabaseSize walks one server through every result of a check, at a size of 1,000 bytes.
 func TestCheckDatabaseSize(t *testing.T) {
-	if maxDatabaseBytes != 4_294_967_296 || databaseSizeInterval != time.Minute {
-		t.Errorf("limit = %d, checked every %v, want 4 GB every minute", int64(maxDatabaseBytes), databaseSizeInterval)
+	if maxDatabaseBytes != 4_294_967_296 || webhookPauseBytes != 4_831_838_208 || databaseSizeInterval != time.Minute {
+		t.Errorf("limits = %d and %d, checked every %v, want 4 GB and 4.5 GB every minute",
+			int64(maxDatabaseBytes), int64(webhookPauseBytes), databaseSizeInterval)
 	}
 	pool, err := openPool(t.Context(), fakeDatabaseSize(t, 1000))
 	if err != nil {
@@ -400,31 +402,40 @@ func TestCheckDatabaseSize(t *testing.T) {
 	defer pool.Close()
 	working := db.New(pool)
 	failing := db.New(failingDB{DBTX: pool, query: "GetDatabaseSize"})
+	const notChecked = "database size not checked: context canceled"
 
 	srv := &Server{}
 	for _, step := range []struct {
-		name     string
-		queries  *db.Queries
-		limit    int64
-		wantFull bool
-		wantLog  string // "" means nothing is logged
+		name                 string
+		queries              *db.Queries
+		fullAt, pauseAt      int64
+		wantFull, wantPaused bool
+		wantLog              []string // the end of each line
 	}{
-		{"one byte below the limit", working, 1001, false, ""},
-		{"check fails while not full", failing, 1000, false, "database size not checked: context canceled"},
-		{"at the limit", working, 1000, true, "DATABASE FULL: 1000 bytes, limit 1000: refusing every POST"},
-		{"still full", working, 999, true, ""},
-		{"check fails while full", failing, 1001, true, "database size not checked: context canceled"},
-		{"wiped", working, 1001, false, "database no longer full: 1000 bytes, limit 1001"},
+		{"one byte below the first limit", working, 1001, 2000, false, false, nil},
+		{"check fails while not full", failing, 1000, 1000, false, false, []string{notChecked}},
+		{"at the first limit", working, 1000, 1001, true, false, []string{"DATABASE FULL, refusing every POST: 1000 bytes, limit 1000"}},
+		{"still between the limits", working, 999, 1001, true, false, nil},
+		{"check fails between the limits", failing, 1001, 1000, true, false, []string{notChecked}},
+		{"at the second limit", working, 900, 1000, true, true, []string{"WEBHOOKS PAUSED: 1000 bytes, limit 1000"}},
+		{"still above both", working, 900, 999, true, true, nil},
+		{"check fails above both", failing, 1001, 1001, true, true, []string{notChecked}},
+		{"room for webhooks again", working, 900, 1001, true, false, []string{"webhooks go on: 1000 bytes, limit 1001"}},
+		{"room for everything again", working, 1001, 2000, false, false, []string{"database no longer full: 1000 bytes, limit 1001"}},
+		{"above both at once", working, 900, 1000, true, true,
+			[]string{"DATABASE FULL, refusing every POST: 1000 bytes, limit 900", "WEBHOOKS PAUSED: 1000 bytes, limit 1000"}},
+		{"wiped", working, 1001, 2000, false, false,
+			[]string{"database no longer full: 1000 bytes, limit 1001", "webhooks go on: 1000 bytes, limit 2000"}},
 	} {
 		logged := captureLog(t)
 		srv.queries = step.queries
-		checkDatabaseSize(t.Context(), srv, step.limit)
+		checkDatabaseSize(t.Context(), srv, step.fullAt, step.pauseAt)
 
-		if got := srv.databaseFull.Load(); got != step.wantFull {
-			t.Errorf("%s: full = %t, want %t", step.name, got, step.wantFull)
+		if full, paused := srv.databaseFull.Load(), srv.webhooksPaused.Load(); full != step.wantFull || paused != step.wantPaused {
+			t.Errorf("%s: full = %t, paused = %t, want %t and %t", step.name, full, paused, step.wantFull, step.wantPaused)
 		}
-		got := strings.TrimSpace(logged.String())
-		if step.wantLog == "" && got != "" || !strings.HasSuffix(got, step.wantLog) {
+		got := slices.Collect(strings.Lines(logged.String()))
+		if !slices.EqualFunc(got, step.wantLog, func(line, end string) bool { return strings.HasSuffix(line, end+"\n") }) {
 			t.Errorf("%s: log = %q, want %q", step.name, got, step.wantLog)
 		}
 	}
@@ -442,16 +453,17 @@ func TestCheckDatabaseSize_Hangs(t *testing.T) {
 		AS 'SELECT 1000::bigint FROM pg_sleep(20)'`)
 	srv := &Server{queries: db.New(pool)}
 	srv.databaseFull.Store(true)
+	srv.webhooksPaused.Store(true)
 	logged := captureLog(t)
 
 	start := time.Now()
-	checkDatabaseSize(t.Context(), srv, 1001)
+	checkDatabaseSize(t.Context(), srv, 1001, 1001)
 
 	if took := time.Since(start); took < 4*time.Second || took > 8*time.Second {
 		t.Errorf("returned after %v, want about 5 s", took)
 	}
-	if !srv.databaseFull.Load() {
-		t.Error("full = false, want the last answer, true")
+	if !srv.databaseFull.Load() || !srv.webhooksPaused.Load() {
+		t.Error("full or paused = false, want the last answers, both true")
 	}
 	if got := logged.String(); !strings.Contains(got, "database size not checked: ") {
 		t.Errorf("log = %q, want it to say that the size was not checked", got)
@@ -469,7 +481,7 @@ func TestDatabaseFull(t *testing.T) {
 		return sendTo(srv, request{method: method, path: path, apiKey: "Alice-key", idempotencyKey: "key-1", body: body})
 	}
 
-	checkDatabaseSize(t.Context(), srv, 1)
+	checkDatabaseSize(t.Context(), srv, 1, 1<<40)
 
 	for _, path := range []string{"/merchants", "/accounts", "/webhook-endpoints", "/deliveries/1/resend", "/transfers",
 		"/test/deposits", "/test/withdrawals", "/unknown"} {
@@ -488,6 +500,6 @@ func TestDatabaseFull(t *testing.T) {
 	checkDeliveryStatus(t, "delivered")
 	checkStatus(t, call(http.MethodDelete, "/webhook-endpoints/1", ""), http.StatusNoContent)
 
-	checkDatabaseSize(t.Context(), srv, 1<<40)
+	checkDatabaseSize(t.Context(), srv, 1<<40, 1<<40)
 	checkStatus(t, call(http.MethodPost, "/accounts", `{"name": "Savings"}`), http.StatusCreated)
 }

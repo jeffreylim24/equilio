@@ -787,7 +787,7 @@ func TestWorkerLog_MerchantsText(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 
-			runLoop(ctx, "worker", func(context.Context) (bool, error) {
+			runLoop(ctx, "worker", neverPaused, func(context.Context) (bool, error) {
 				defer cancel() // once is enough
 				return deliverNext(t.Context(), testPool, tc.client, anyLane)
 			})
@@ -1154,7 +1154,7 @@ func TestRunWorkers_ManySlowURLs(t *testing.T) {
 	startLoop(t, func(ctx context.Context, pool *pgxpool.Pool) {
 		client := testClient()
 		client.Timeout = 200 * time.Millisecond // the real one would make this test slow
-		runWorkers(ctx, pool, client)
+		runWorkers(ctx, pool, client, neverPaused)
 	})
 
 	waitFor(t, "SELECT count(*) FROM deliveries WHERE status = 'delivered'", 1) // Alice's
