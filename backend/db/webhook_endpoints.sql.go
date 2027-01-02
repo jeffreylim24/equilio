@@ -127,3 +127,16 @@ func (q *Queries) LockWebhookEndpoint(ctx context.Context, id int64) (pgtype.Tim
 	err := row.Scan(&disabled_at)
 	return disabled_at, err
 }
+
+const markWebhookEndpointSlow = `-- name: MarkWebhookEndpointSlow :exec
+UPDATE webhook_endpoints
+SET slow_until = now() + interval '10 minutes'
+WHERE id = $1
+`
+
+// For a URL that was slow to answer. Until the 10 minutes are over, a quick answer changes nothing: a URL
+// that hangs every other time would otherwise keep coming back to the workers that skip slow ones.
+func (q *Queries) MarkWebhookEndpointSlow(ctx context.Context, id int64) error {
+	_, err := q.db.Exec(ctx, markWebhookEndpointSlow, id)
+	return err
+}

@@ -27,6 +27,8 @@ const claimNextDelivery = `-- name: ClaimNextDelivery :one
 WITH turn AS (
   SELECT endpoint.id FROM webhook_endpoints AS endpoint
   WHERE endpoint.disabled_at IS NULL
+    AND (NOT $2::bool OR endpoint.created_at <= now() - interval '10 minutes')
+    AND (NOT $3::bool OR endpoint.slow_until <= now())
     AND EXISTS (
       SELECT 1 FROM deliveries AS due
       WHERE due.webhook_endpoint_id = endpoint.id
@@ -79,20 +81,27 @@ FROM events, webhook_endpoints
 WHERE deliveries.id = (SELECT id FROM candidate)
   AND events.id = deliveries.event_id
   AND webhook_endpoints.id = deliveries.webhook_endpoint_id
-RETURNING deliveries.id, deliveries.lease_id, deliveries.attempts,
+RETURNING deliveries.id, deliveries.lease_id, deliveries.attempts, deliveries.webhook_endpoint_id,
   webhook_endpoints.url, webhook_endpoints.secret,
   events.id AS event_id, events.type AS event_type, events.payload
 `
 
+type ClaimNextDeliveryParams struct {
+	LeaseSeconds float64 `json:"lease_seconds"`
+	SkipNew      bool    `json:"skip_new"`
+	SkipSlow     bool    `json:"skip_slow"`
+}
+
 type ClaimNextDeliveryRow struct {
-	ID        int64       `json:"id"`
-	LeaseID   pgtype.UUID `json:"lease_id"`
-	Attempts  int32       `json:"attempts"`
-	Url       string      `json:"url"`
-	Secret    string      `json:"secret"`
-	EventID   int64       `json:"event_id"`
-	EventType string      `json:"event_type"`
-	Payload   []byte      `json:"payload"`
+	ID                int64       `json:"id"`
+	LeaseID           pgtype.UUID `json:"lease_id"`
+	Attempts          int32       `json:"attempts"`
+	WebhookEndpointID int64       `json:"webhook_endpoint_id"`
+	Url               string      `json:"url"`
+	Secret            string      `json:"secret"`
+	EventID           int64       `json:"event_id"`
+	EventType         string      `json:"event_type"`
+	Payload           []byte      `json:"payload"`
 }
 
 // Claims a delivery that is due, or whose worker let its lease run out, and returns everything
@@ -101,18 +110,22 @@ type ClaimNextDeliveryRow struct {
 //
 // URLs take turns: of those with something to send, the one tried longest ago goes next, with its
 // oldest delivery. So a URL waits for its turn at most, and not for the whole backlog of the others.
-// With as many slow URLs as workers, that turn can still take a while to come. A URL that is already
-// being sent to is skipped, so a slow one holds up one worker and not all of them.
+// A URL that is already being sent to is skipped, so a slow one holds up one worker and not all of them.
+//
+// With as many slow URLs as workers, a turn can still take a while to come. So some workers set skip_slow,
+// and some skip_new too, because replacing a URL again and again would otherwise always give a clean one.
+// A URL that starts to hang, at any age, still holds such a worker for one send, and only then counts as slow.
 //
 // The URL is locked before the delivery, the same order as when switching one off, so the two can't
 // deadlock. It also means that only one worker at a time picks from a URL.
-func (q *Queries) ClaimNextDelivery(ctx context.Context, leaseSeconds float64) (ClaimNextDeliveryRow, error) {
-	row := q.db.QueryRow(ctx, claimNextDelivery, leaseSeconds)
+func (q *Queries) ClaimNextDelivery(ctx context.Context, arg ClaimNextDeliveryParams) (ClaimNextDeliveryRow, error) {
+	row := q.db.QueryRow(ctx, claimNextDelivery, arg.LeaseSeconds, arg.SkipNew, arg.SkipSlow)
 	var i ClaimNextDeliveryRow
 	err := row.Scan(
 		&i.ID,
 		&i.LeaseID,
 		&i.Attempts,
+		&i.WebhookEndpointID,
 		&i.Url,
 		&i.Secret,
 		&i.EventID,

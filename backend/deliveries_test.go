@@ -245,7 +245,7 @@ func TestGetDelivery(t *testing.T) {
 	createDeliveries(t, url)
 	for range 3 {
 		makeDue(t)
-		deliverNext(t.Context(), testPool, testClient())
+		deliverNext(t.Context(), testPool, testClient(), anyLane)
 	}
 
 	rec := getDelivery("Alice", "1")
@@ -401,7 +401,7 @@ func TestResend(t *testing.T) {
 				t.Errorf("delivery = %+v, want %+v", got, want)
 			}
 
-			deliverNext(t.Context(), testPool, testClient())
+			deliverNext(t.Context(), testPool, testClient(), anyLane)
 			checkDeliveryStatus(t, tc.wantStatus)
 			checkAttempts(t, tc.wantAttempts)
 			checkNothingToClaim(t) // one more try, not a new series
@@ -500,11 +500,11 @@ func TestResend_AgainstWorker(t *testing.T) {
 			// The resend reads a few things before it takes its lock. Starting a little later each
 			// round lets both of them be first at times.
 			time.Sleep(time.Duration(round) * 200 * time.Microsecond)
-			deliverNext(t.Context(), testPool, testClient())
+			deliverNext(t.Context(), testPool, testClient(), anyLane)
 		})
 		wg.Go(func() {
 			resent = postResend("Alice", "1")
-			deliverNext(t.Context(), testPool, testClient())
+			deliverNext(t.Context(), testPool, testClient(), anyLane)
 		})
 		wg.Wait()
 
@@ -515,7 +515,7 @@ func TestResend_AgainstWorker(t *testing.T) {
 			}
 		}
 		makeDue(t)
-		deliverNext(t.Context(), testPool, testClient())
+		deliverNext(t.Context(), testPool, testClient(), anyLane)
 		checkDeliveryStatus(t, "delivered")
 		if n := requests.Load(); n != 1 {
 			t.Errorf("round %d: the merchant got %d requests, want 1", round, n)
@@ -534,7 +534,7 @@ func TestResend_ClickedTwice(t *testing.T) {
 	if got := countStatuses(recs); got[http.StatusAccepted] != 10 {
 		t.Errorf("statuses = %v, want 10 times 202", got)
 	}
-	deliverNext(t.Context(), testPool, testClient())
+	deliverNext(t.Context(), testPool, testClient(), anyLane)
 	checkDeliveryStatus(t, "failed")
 	checkAttempts(t, "24 500 bad status")
 	checkNothingToClaim(t)

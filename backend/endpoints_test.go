@@ -176,7 +176,7 @@ func TestRegisterEndpoint(t *testing.T) {
 
 	seed(t, alice.ID, 500)
 	relayOne(t, true)
-	if _, err := deliverNext(t.Context(), testPool, testClient()); err != nil {
+	if _, err := deliverNext(t.Context(), testPool, testClient(), anyLane); err != nil {
 		t.Fatalf("deliverNext: %v", err)
 	}
 	if err := verifyWebhook(created.Secret, signature, body, time.Now()); err != nil {
@@ -403,7 +403,7 @@ func TestDisableEndpoint_DuringSend(t *testing.T) {
 				w.WriteHeader(answer)
 			}))
 
-			found, err := deliverNext(t.Context(), testPool, testClient())
+			found, err := deliverNext(t.Context(), testPool, testClient(), anyLane)
 			if !found || (err == nil) != (answer == http.StatusOK) {
 				t.Errorf("deliverNext = %t, %v", found, err)
 			}

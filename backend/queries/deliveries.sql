@@ -26,8 +26,11 @@ FOR SHARE OF webhook_endpoints;
 --
 -- URLs take turns: of those with something to send, the one tried longest ago goes next, with its
 -- oldest delivery. So a URL waits for its turn at most, and not for the whole backlog of the others.
--- With as many slow URLs as workers, that turn can still take a while to come. A URL that is already
--- being sent to is skipped, so a slow one holds up one worker and not all of them.
+-- A URL that is already being sent to is skipped, so a slow one holds up one worker and not all of them.
+--
+-- With as many slow URLs as workers, a turn can still take a while to come. So some workers set skip_slow,
+-- and some skip_new too, because replacing a URL again and again would otherwise always give a clean one.
+-- A URL that starts to hang, at any age, still holds such a worker for one send, and only then counts as slow.
 --
 -- The URL is locked before the delivery, the same order as when switching one off, so the two can't
 -- deadlock. It also means that only one worker at a time picks from a URL.
@@ -35,6 +38,8 @@ FOR SHARE OF webhook_endpoints;
 WITH turn AS (
   SELECT endpoint.id FROM webhook_endpoints AS endpoint
   WHERE endpoint.disabled_at IS NULL
+    AND (NOT @skip_new::bool OR endpoint.created_at <= now() - interval '10 minutes')
+    AND (NOT @skip_slow::bool OR endpoint.slow_until <= now())
     AND EXISTS (
       SELECT 1 FROM deliveries AS due
       WHERE due.webhook_endpoint_id = endpoint.id
@@ -87,7 +92,7 @@ FROM events, webhook_endpoints
 WHERE deliveries.id = (SELECT id FROM candidate)
   AND events.id = deliveries.event_id
   AND webhook_endpoints.id = deliveries.webhook_endpoint_id
-RETURNING deliveries.id, deliveries.lease_id, deliveries.attempts,
+RETURNING deliveries.id, deliveries.lease_id, deliveries.attempts, deliveries.webhook_endpoint_id,
   webhook_endpoints.url, webhook_endpoints.secret,
   events.id AS event_id, events.type AS event_type, events.payload;
 

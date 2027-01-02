@@ -482,7 +482,7 @@ func TestDatabaseFull(t *testing.T) {
 	checkStatus(t, call(http.MethodGet, "/accounts", ""), http.StatusOK)
 	checkStatus(t, call(http.MethodGet, "/healthz", ""), http.StatusOK)
 	relayOne(t, true)
-	if _, err := deliverNext(t.Context(), testPool, testClient()); err != nil {
+	if _, err := deliverNext(t.Context(), testPool, testClient(), anyLane); err != nil {
 		t.Fatalf("deliverNext: %v", err)
 	}
 	checkDeliveryStatus(t, "delivered")
