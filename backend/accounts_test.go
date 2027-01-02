@@ -335,7 +335,7 @@ func TestCreateAccount_DoesNotBlockTransfers(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	req, err := newTransferRequest(ctx, "", "Alice", rand.Text(), transferBody(alice.ID, bob.ID, 30))
+	req, err := newPostRequest(ctx, "/transfers", "Alice-key", rand.Text(), transferBody(alice.ID, bob.ID, 30))
 	if err != nil {
 		t.Fatalf("build request: %v", err)
 	}

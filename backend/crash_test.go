@@ -423,7 +423,7 @@ func startOpenTransfer(t *testing.T, server *serverProcess) openTransfer {
 		t.Fatalf("lock account: %v", err)
 	}
 
-	req, err := newTransferRequest(t.Context(), server.baseURL, "Alice", "k", transferBody(tr.alice.ID, tr.bob.ID, 200))
+	req, err := newPostRequest(t.Context(), server.baseURL+"/transfers", "Alice-key", "k", transferBody(tr.alice.ID, tr.bob.ID, 200))
 	if err != nil {
 		t.Fatalf("build request: %v", err)
 	}
@@ -590,7 +590,7 @@ func TestKillServer(t *testing.T) {
 
 		paid := 0
 		pay := func() {
-			req, err := newTransferRequest(t.Context(), server.baseURL, "Bob", fmt.Sprintf("payment-%d", paid), transferBody(bob.ID, alice.ID, 1))
+			req, err := newPostRequest(t.Context(), server.baseURL+"/transfers", "Bob-key", fmt.Sprintf("payment-%d", paid), transferBody(bob.ID, alice.ID, 1))
 			if err != nil {
 				t.Fatalf("build request: %v", err)
 			}

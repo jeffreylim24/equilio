@@ -22,9 +22,14 @@ import (
 const (
 	chaosMerchants = 10
 	chaosClients   = 20
-	// Payments of up to half an account's starting balance, so accounts keep running low.
-	chaosBalance   = 1000
-	chaosMaxAmount = 500
+	// Transfers of up to half an account's starting balance, so accounts keep running low.
+	chaosBalance     = 1_000_000 // the most that one deposit can bring in
+	chaosMaxTransfer = chaosBalance / 2
+
+	// One payment in 10 is a withdrawal. Nothing brings that money back, so the amounts are small: 30,000 of
+	// them, twice what a run makes, would take out less than a third of it all.
+	withdrawalOneIn    = 10
+	chaosMaxWithdrawal = 200
 
 	// When things happen, counted from the start of the traffic.
 	merchantsDownAt  = 30 * time.Second
@@ -42,7 +47,7 @@ const (
 // then can a crash leave a webhook that arrived but isn't recorded as delivered.
 var serverKillsAt = []time.Duration{45 * time.Second, 65 * time.Second, 110 * time.Second}
 
-// TestChaos keeps 20 clients paying each other at random while the server is killed three times
+// TestChaos keeps 20 clients paying at random through the public API while the server is killed three times,
 // every merchant goes down and then fails 30% of requests, and clients lose some of the answers.
 // Afterwards it compares what the clients were told, what the database holds and what the merchants
 // saved, and logs the numbers:
@@ -53,17 +58,19 @@ func TestChaos(t *testing.T) {
 		t.Skip("takes several minutes; set CHAOS=1 to run it")
 	}
 	server := buildServer(t)
-	resetDB(t)
-	merchants := createChaosMerchants(t)
+	fundingID := resetDB(t)
 	server.start(t)
+	merchants := createChaosMerchants(t, server.baseURL)
 
-	tr := startTraffic(t, server.baseURL, merchants)
+	tr := startTraffic(t, server.baseURL, merchants, fundingID)
 	runChaos(t, server, tr, merchants)
 	notes := tr.finish(t)
 	logTraffic(t, notes)
 	waitUntilSettled(t, chaosSettleLimit, logProgress(t))
 
 	checkNotesMatchTransfers(t, notes)
+	checkDeposits(t)
+	checkNotesMatchBalances(t, merchants, notes, fundingID)
 	checkLedgerClean(t)
 	checkWebhooks(t, merchants, notes)
 	checkChaosHappened(t, merchants, notes)
@@ -71,21 +78,44 @@ func TestChaos(t *testing.T) {
 
 // chaosMerchant is a merchant with one account and its own server for webhooks.
 type chaosMerchant struct {
-	account db.Account
-	server  *fakeMerchant
+	accountID int64
+	apiKey    string
+	server    *fakeMerchant
 }
 
-func createChaosMerchants(t *testing.T) []chaosMerchant {
+// createChaosMerchants sets the merchants up through the API, each with a webhook URL and one deposit.
+func createChaosMerchants(t *testing.T, baseURL string) []chaosMerchant {
 	t.Helper()
 	merchants := make([]chaosMerchant, chaosMerchants)
 	for i := range merchants {
-		account := createAccount(t, fmt.Sprintf("Merchant-%d", i))
-		server := startFakeMerchant(t)
-		addEndpoint(t, account, server.url)
-		seed(t, account.ID, chaosBalance)
-		merchants[i] = chaosMerchant{account, server}
+		m := chaosMerchant{server: startFakeMerchant(t)}
+		name := fmt.Sprintf(`{"name": "Merchant-%d"}`, i)
+		m.apiKey = create[struct {
+			APIKey string `json:"api_key"`
+		}](t, baseURL+"/merchants", "", "", name).APIKey
+		m.accountID = create[db.Account](t, baseURL+"/accounts", m.apiKey, "", name).ID
+
+		m.server.secret = create[struct {
+			Secret string `json:"secret"`
+		}](t, baseURL+"/webhook-endpoints", m.apiKey, "", fmt.Sprintf(`{"url": %q}`, m.server.url)).Secret
+		// The express workers skip URLs registered in the last 10 minutes, which is longer than the traffic
+		// lasts, so they would have nothing to do.
+		makeProven(t, m.server.url)
+
+		create[db.Transfer](t, baseURL+"/test/deposits", m.apiKey, "setup", testMoneyBody(m.accountID, chaosBalance))
+		merchants[i] = m
 	}
 	return merchants
+}
+
+// create sends a POST that must be answered with a 201, and returns the answer's body.
+func create[T any](t *testing.T, url, apiKey, idempotencyKey, body string) T {
+	t.Helper()
+	status, created, err := post[T](t.Context(), http.DefaultClient, url, apiKey, idempotencyKey, body)
+	if err != nil || status != http.StatusCreated {
+		t.Fatalf("POST %s: status %d, error %v, want 201", url, status, err)
+	}
+	return created
 }
 
 // runChaos follows the timeline until the traffic should stop, and leaves everything healthy.
@@ -128,7 +158,8 @@ func runChaos(t *testing.T, server *serverProcess, tr *traffic, merchants []chao
 
 // note is what a client writes down about one payment once it has a final answer.
 type note struct {
-	from, to, amount int64
+	kind             string      // "transfer" or "withdrawal"
+	from, to, amount int64       // to is the funding account for a withdrawal
 	paid             bool        // false if it was refused for lack of money
 	transfer         db.Transfer // as the server described it, if paid
 	retries          int
@@ -137,19 +168,27 @@ type note struct {
 	took             time.Duration // how long the answered request took
 }
 
-// traffic is a group of clients paying each other. Call finish to get their notes.
+// matches reports whether transfer is the payment that the client asked for.
+func (n note) matches(transfer db.Transfer) bool {
+	return transfer.Type == n.kind && transfer.FromAccountID == n.from && transfer.ToAccountID == n.to && transfer.Amount == n.amount
+}
+
+// traffic is a group of clients making payments. Call finish to get their notes.
 type traffic struct {
-	start   time.Time
-	baseURL atomic.Pointer[string] // changes when the server restarts
+	merchants []chaosMerchant
+	fundingID int64
+	start     time.Time
+	baseURL   atomic.Pointer[string] // changes when the server restarts
+
 	clients sync.WaitGroup
 	notes   [chaosClients][]note
 	errs    [chaosClients]error
 }
 
 // startTraffic starts the clients. Each sends its next payment as soon as the last is answered.
-func startTraffic(t *testing.T, baseURL string, merchants []chaosMerchant) *traffic {
+func startTraffic(t *testing.T, baseURL string, merchants []chaosMerchant, fundingID int64) *traffic {
 	t.Helper()
-	tr := &traffic{start: time.Now()}
+	tr := &traffic{merchants: merchants, fundingID: fundingID, start: time.Now()}
 	tr.baseURL.Store(&baseURL)
 	httpClient := &http.Client{
 		Timeout:   10 * time.Second,
@@ -163,7 +202,7 @@ func startTraffic(t *testing.T, baseURL string, merchants []chaosMerchant) *traf
 			// No new payments after the end, but the last one still gets its answer: it may
 			// have been made, and then somebody has to know about it.
 			for time.Since(tr.start) < trafficStopsAt {
-				n, err := tr.pay(ctx, httpClient, merchants)
+				n, err := tr.pay(ctx, httpClient)
 				if err != nil {
 					tr.errs[i] = err
 					return
@@ -187,13 +226,23 @@ func (tr *traffic) finish(t *testing.T) []note {
 	return slices.Concat(tr.notes[:]...)
 }
 
-// pay makes one payment between two random merchants. It sends the same idempotency key until it
-// hears a final answer: 201 (paid) or 409 (refused). An error means an answer that should never
-// happen, or that the test has ended.
-func (tr *traffic) pay(ctx context.Context, client *http.Client, merchants []chaosMerchant) (note, error) {
-	pair := mathrand.Perm(len(merchants))
-	from, to := merchants[pair[0]].account, merchants[pair[1]].account
-	n := note{from: from.ID, to: to.ID, amount: 1 + mathrand.Int64N(chaosMaxAmount)}
+// choosePayment picks a random merchant, and has it pay another one or withdraw some of its money.
+func (tr *traffic) choosePayment() (n note, apiKey, path, body string) {
+	pair := mathrand.Perm(len(tr.merchants))
+	from, to := tr.merchants[pair[0]], tr.merchants[pair[1]]
+	if mathrand.IntN(withdrawalOneIn) == 0 {
+		n = note{kind: "withdrawal", from: from.accountID, to: tr.fundingID, amount: 1 + mathrand.Int64N(chaosMaxWithdrawal)}
+		return n, from.apiKey, "/test/withdrawals", testMoneyBody(n.from, n.amount)
+	}
+	n = note{kind: "transfer", from: from.accountID, to: to.accountID, amount: 1 + mathrand.Int64N(chaosMaxTransfer)}
+	return n, from.apiKey, "/transfers", transferBody(n.from, n.to, n.amount)
+}
+
+// pay makes one payment. It sends the same request with the same idempotency key until it hears a
+// final answer: 201 (paid) or 409 (refused). An error means an answer that should never happen, or
+// that the test has ended.
+func (tr *traffic) pay(ctx context.Context, client *http.Client) (note, error) {
+	n, apiKey, path, body := tr.choosePayment()
 	key := rand.Text()
 
 	for ; ; n.retries++ {
@@ -201,7 +250,7 @@ func (tr *traffic) pay(ctx context.Context, client *http.Client, merchants []cha
 			return n, ctx.Err()
 		}
 		n.sentAt = time.Since(tr.start)
-		status, transfer, err := postTransferTo(ctx, client, *tr.baseURL.Load(), from.Name, key, transferBody(n.from, n.to, n.amount))
+		status, transfer, err := post[db.Transfer](ctx, client, *tr.baseURL.Load()+path, apiKey, key, body)
 		n.took = time.Since(tr.start) - n.sentAt
 		heard := err == nil
 		if heard && n.sentAt >= answersLostFrom && mathrand.IntN(answerLostOneIn) == 0 {
@@ -225,32 +274,29 @@ func (tr *traffic) pay(ctx context.Context, client *http.Client, merchants []cha
 	}
 }
 
-// postTransferTo sends POST /transfers over the network. The error covers every way of not getting
-// a complete answer, including one cut off halfway.
-func postTransferTo(ctx context.Context, client *http.Client, baseURL, caller, key, body string) (status int, transfer db.Transfer, err error) {
-	req, err := newTransferRequest(ctx, baseURL, caller, key, body)
+// post sends a POST over the network and returns the body of a 201. The error covers every way of not
+// getting a complete answer, including one cut off halfway.
+func post[T any](ctx context.Context, client *http.Client, url, apiKey, idempotencyKey, body string) (status int, created T, err error) {
+	req, err := newPostRequest(ctx, url, apiKey, idempotencyKey, body)
 	if err != nil {
-		return 0, transfer, err
+		return 0, created, err
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return 0, transfer, err
+		return 0, created, err
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusCreated {
-		err = json.NewDecoder(res.Body).Decode(&transfer)
+		err = json.NewDecoder(res.Body).Decode(&created)
 	}
-	return res.StatusCode, transfer, err
+	return res.StatusCode, created, err
 }
 
-// checkNotesMatchTransfers compares what the clients were told with the transfers that exist, in
-// both directions. This is what finds a retry that paid twice: the reconciler and the merchants
-// would see two good transfers.
-func checkNotesMatchTransfers(t *testing.T, notes []note) {
+// readPayments returns every transfer that the clients made, by ID. Deposits aren't theirs: see
+// checkDeposits.
+func readPayments(t *testing.T) map[int64]db.Transfer {
 	t.Helper()
-	rows, err := testPool.Query(t.Context(), `
-		SELECT transfers.* FROM transfers JOIN accounts ON accounts.id = from_account_id
-		WHERE NOT accounts.is_funding`)
+	rows, err := testPool.Query(t.Context(), "SELECT * FROM transfers WHERE type <> 'deposit'")
 	if err != nil {
 		t.Fatalf("read transfers: %v", err)
 	}
@@ -258,10 +304,20 @@ func checkNotesMatchTransfers(t *testing.T, notes []note) {
 	if err != nil {
 		t.Fatalf("read transfers: %v", err)
 	}
-	unclaimed := make(map[int64]db.Transfer, len(transfers))
+	payments := make(map[int64]db.Transfer, len(transfers))
 	for _, transfer := range transfers {
-		unclaimed[transfer.ID] = transfer
+		payments[transfer.ID] = transfer
 	}
+	return payments
+}
+
+// checkNotesMatchTransfers compares what the clients asked for and were told with the transfers that
+// exist, in both directions. This is what finds a retry that paid twice: the reconciler and the merchants
+// would see two good transfers.
+func checkNotesMatchTransfers(t *testing.T, notes []note) {
+	t.Helper()
+	unclaimed := readPayments(t)
+	total := len(unclaimed)
 
 	var lost, wrong int
 	for _, n := range notes {
@@ -273,17 +329,43 @@ func checkNotesMatchTransfers(t *testing.T, notes []note) {
 		switch {
 		case !ok:
 			lost++
-		case got.FromAccountID != n.from || got.ToAccountID != n.to || got.Amount != n.amount:
+		case !n.matches(got) || !n.matches(n.transfer):
 			wrong++
 		}
 	}
-	t.Logf("transfers: %d in the database, %d lost, %d wrong, %d that no client knows about", len(transfers), lost, wrong, len(unclaimed))
+	t.Logf("payments: %d in the database, %d lost, %d wrong, %d that no client knows about; %d in the database are withdrawals",
+		total, lost, wrong, len(unclaimed), queryInt(t, "SELECT count(*) FROM transfers WHERE type = 'withdrawal'"))
 	if lost+wrong+len(unclaimed) > 0 {
-		t.Error("the clients' notes and the transfers don't match")
+		t.Error("the clients' notes and the payments don't match")
 	}
 }
 
-// checkWebhooks checks that every merchant saved each transfer it was part of exactly once.
+// checkDeposits checks that nobody made a deposit but the setup, which made one for each merchant.
+func checkDeposits(t *testing.T) {
+	t.Helper()
+	if deposits := queryInt(t, "SELECT count(*) FROM transfers WHERE type = 'deposit'"); deposits != chaosMerchants {
+		t.Errorf("%d deposits were made, want the %d of the setup", deposits, chaosMerchants)
+	}
+}
+
+// checkNotesMatchBalances works out from the clients' notes how much every account should hold.
+func checkNotesMatchBalances(t *testing.T, merchants []chaosMerchant, notes []note, fundingID int64) {
+	t.Helper()
+	want := map[int64]int64{fundingID: -chaosMerchants * chaosBalance}
+	for _, m := range merchants {
+		want[m.accountID] = chaosBalance
+	}
+	for _, n := range notes {
+		if n.paid {
+			want[n.from] -= n.amount
+			want[n.to] += n.amount
+		}
+	}
+	t.Logf("money: %d cents deposited, %d left after the withdrawals", chaosMerchants*chaosBalance, -want[fundingID])
+	checkBalances(t, want)
+}
+
+// checkWebhooks checks that every merchant saved each payment it was part of exactly once.
 func checkWebhooks(t *testing.T, merchants []chaosMerchant, notes []note) {
 	t.Helper()
 	expected := map[int64]int{} // by account ID
@@ -297,8 +379,8 @@ func checkWebhooks(t *testing.T, merchants []chaosMerchant, notes []note) {
 	var wanted, saved, repeated int
 	var slowest time.Duration
 	for _, m := range merchants {
-		want := expected[m.account.ID] + 1 // the deposit that seeded the account
-		checkMerchantHasAll(t, m.server, m.account.ID, want)
+		want := expected[m.accountID] + 1 // the deposit of the setup
+		checkMerchantHasAll(t, m.server, m.accountID, want)
 		payments, repeats := m.server.received()
 		wanted, saved, repeated = wanted+want, saved+payments, repeated+repeats
 		slowest = max(slowest, m.server.slowest)
@@ -313,9 +395,12 @@ func checkWebhooks(t *testing.T, merchants []chaosMerchant, notes []note) {
 // checkChaosHappened fails a run that was too quiet to prove anything.
 func checkChaosHappened(t *testing.T, merchants []chaosMerchant, notes []note) {
 	t.Helper()
-	var refused, paidUnheard, repeats int
+	var refused, paidUnheard, withdrawnUnheard, repeats int
 	for _, n := range notes {
 		paidUnheard += n.paidUnheard
+		if n.kind == "withdrawal" {
+			withdrawnUnheard += n.paidUnheard
+		}
 		if !n.paid {
 			refused++
 		}
@@ -324,9 +409,10 @@ func checkChaosHappened(t *testing.T, merchants []chaosMerchant, notes []note) {
 		_, r := m.server.received()
 		repeats += r
 	}
-	t.Logf("retries of a payment that had already been made: %d", paidUnheard)
-	if refused == 0 || paidUnheard == 0 || repeats == 0 {
-		t.Errorf("%d payments refused, %d made but not heard of, %d webhooks repeated: want some of each", refused, paidUnheard, repeats)
+	t.Logf("retries of a payment that had already been made: %d, of which %d withdrawals", paidUnheard, withdrawnUnheard)
+	if refused == 0 || paidUnheard == withdrawnUnheard || withdrawnUnheard == 0 || repeats == 0 {
+		t.Errorf("%d payments refused, %d made but not heard of (%d withdrawals), %d webhooks repeated: want some of each, and of both kinds",
+			refused, paidUnheard, withdrawnUnheard, repeats)
 	}
 }
 
@@ -343,13 +429,13 @@ func logTraffic(t *testing.T, notes []note) {
 		{"chaos", merchantsDownAt, trafficStopsAt},
 	} {
 		var paid, refused, retries int
-		var took []time.Duration
+		took := map[string][]time.Duration{} // by kind
 		for _, n := range notes {
 			// The last answers can come after the end; they belong to the last phase.
 			if n.sentAt < phase.from || n.sentAt >= phase.to && phase.to != trafficStopsAt {
 				continue
 			}
-			took = append(took, n.took)
+			took[n.kind] = append(took[n.kind], n.took)
 			retries += n.retries
 			if n.paid {
 				paid++
@@ -357,8 +443,9 @@ func logTraffic(t *testing.T, notes []note) {
 				refused++
 			}
 		}
-		t.Logf("%s: %d paid (%.0f per second), %d refused, %d retries, p95 %v", phase.name,
-			paid, float64(paid)/(phase.to-phase.from).Seconds(), refused, retries, p95(took).Round(100*time.Microsecond))
+		t.Logf("%s: %d paid (%.0f per second), %d refused, %d retries, p95 %v for transfers and %v for withdrawals", phase.name,
+			paid, float64(paid)/(phase.to-phase.from).Seconds(), refused, retries,
+			p95(took["transfer"]).Round(100*time.Microsecond), p95(took["withdrawal"]).Round(100*time.Microsecond))
 	}
 }
 
