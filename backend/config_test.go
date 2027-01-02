@@ -14,6 +14,7 @@ func TestLoadConfig(t *testing.T) {
 		{"defaults", map[string]string{"DATABASE_URL": url}, config{databaseURL: url, port: "8080"}, false},
 		{"own port", map[string]string{"DATABASE_URL": url, "PORT": "9000"}, config{databaseURL: url, port: "9000"}, false},
 		{"dev mode", map[string]string{"DATABASE_URL": url, "DEV_MODE": "true"}, config{databaseURL: url, port: "8080", devMode: true}, false},
+		{"client IP header", map[string]string{"DATABASE_URL": url, "CLIENT_IP_HEADER": "Fly-Client-IP"}, config{databaseURL: url, port: "8080", clientIPHeader: "Fly-Client-IP"}, false},
 		{"dev mode yes", map[string]string{"DATABASE_URL": url, "DEV_MODE": "yes"}, config{}, true},
 		{"dev mode TRUE", map[string]string{"DATABASE_URL": url, "DEV_MODE": "TRUE"}, config{}, true},
 		{"dev mode 1", map[string]string{"DATABASE_URL": url, "DEV_MODE": "1"}, config{}, true},

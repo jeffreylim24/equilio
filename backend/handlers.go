@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +25,10 @@ type Server struct {
 	pool    *pgxpool.Pool
 	// devMode lets merchants register URLs that are http, on any port or on private addresses.
 	devMode bool
+	// limits is nil if clients may send as much as they like.
+	limits *limits
+	// databaseFull is set while the database is too big to take more. See checkDatabaseSize.
+	databaseFull atomic.Bool
 }
 
 // sendJSON writes v as a JSON response with the given status code.
@@ -48,11 +53,12 @@ func sendInternalError(w http.ResponseWriter, label string, err error) {
 	sendError(w, http.StatusInternalServerError, "internal error")
 }
 
-// clientError is a request the client got wrong: the status to answer with, and a message that
-// is safe to send back.
+// clientError is a request the client got wrong or sent too soon: the status to answer with, and a
+// message that is safe to send back.
 type clientError struct {
-	status int
-	msg    string
+	status     int
+	msg        string
+	retryAfter time.Duration // when the same request may work; 0 if waiting won't help
 }
 
 func (e *clientError) Error() string {
@@ -71,12 +77,20 @@ func sendFailure(w http.ResponseWriter, label string, err error) {
 	var notFound *accountNotFoundError
 	switch {
 	case errors.As(err, &client):
+		if client.retryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.FormatInt(wholeSeconds(client.retryAfter), 10))
+		}
 		sendError(w, client.status, client.msg)
 	case errors.As(err, &notFound):
 		sendError(w, http.StatusNotFound, notFound.Error())
 	default:
 		sendInternalError(w, label, err)
 	}
+}
+
+// wholeSeconds rounds up, so that a client that waits this long has waited long enough.
+func wholeSeconds(d time.Duration) int64 {
+	return int64((d + time.Second - 1) / time.Second)
 }
 
 // healthTimeout is how long the database may take to answer a health check.

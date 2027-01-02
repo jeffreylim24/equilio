@@ -184,12 +184,21 @@ type request struct {
 	apiKey         string
 	idempotencyKey string
 	body           string
-	devMode        bool // the server's DEV_MODE
+	devMode        bool   // the server's DEV_MODE
+	clientIP       string // sent in the header testIPHeader
 }
+
+// testIPHeader is the header that tests put a client's address in.
+const testIPHeader = "Client-IP"
 
 // send makes the API call through the real routes and returns the recorded response. It takes no
 // *testing.T, so it is safe to call from any goroutine.
 func send(r request) *httptest.ResponseRecorder {
+	return sendTo(&Server{queries: db.New(testPool), pool: testPool, devMode: r.devMode}, r)
+}
+
+// sendTo is send to a server of the test's own, which has to set devMode itself.
+func sendTo(srv *Server, r request) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(r.method, r.path, strings.NewReader(r.body))
 	if r.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+r.apiKey)
@@ -197,7 +206,9 @@ func send(r request) *httptest.ResponseRecorder {
 	if r.idempotencyKey != "" {
 		req.Header.Set("Idempotency-Key", r.idempotencyKey)
 	}
-	srv := &Server{queries: db.New(testPool), pool: testPool, devMode: r.devMode}
+	if r.clientIP != "" {
+		req.Header.Set(testIPHeader, r.clientIP)
+	}
 	rec := httptest.NewRecorder()
 	srv.routes().ServeHTTP(rec, req)
 	return rec

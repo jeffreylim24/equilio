@@ -13,11 +13,13 @@ type config struct {
 	port        string
 	// devMode allows webhook URLs that are http or private addresses, such as this machine.
 	devMode bool
+	// clientIPHeader is the header in which the proxy in front of us puts the client's address, or "".
+	clientIPHeader string
 }
 
 // loadConfig reads the environment through getenv, which is os.Getenv outside tests.
 func loadConfig(getenv func(string) string) (config, error) {
-	cfg := config{databaseURL: getenv("DATABASE_URL"), port: getenv("PORT")}
+	cfg := config{databaseURL: getenv("DATABASE_URL"), port: getenv("PORT"), clientIPHeader: getenv("CLIENT_IP_HEADER")}
 	if cfg.databaseURL == "" {
 		return config{}, errors.New("DATABASE_URL is required")
 	}

@@ -1,11 +1,12 @@
 // Command backend runs the Equilio payments API: merchants create accounts and
-// move money between them over HTTP. The relay, the webhook workers and an hourly check of
-// the ledger run in the background of the same process. SIGINT or SIGTERM stops it once the
-// open requests are finished.
+// move money between them over HTTP. The relay, the webhook workers, an hourly check of the
+// ledger and a check of the database's size every minute run in the background of the same
+// process. SIGINT or SIGTERM stops it once the open requests are finished.
 //
-// It reads DATABASE_URL (required), PORT (default 8080) and DEV_MODE from the environment.
-// DEV_MODE=true lets merchants register http URLs and private addresses, and lets webhooks go there,
-// for local development only.
+// It reads DATABASE_URL (required), PORT (default 8080), DEV_MODE and CLIENT_IP_HEADER from the
+// environment. DEV_MODE=true lets merchants register http URLs and private addresses, lets webhooks go
+// there, and switches the limits on requests and writes off, for local development only.
+// CLIENT_IP_HEADER names the header in which a proxy in front of the server puts the client's address.
 package main
 
 import (
@@ -59,14 +60,19 @@ func main() {
 	}
 	queries := db.New(pool)
 
-	// Never canceled: all three are safe to stop at any point, so they end with the process, after the
+	srv := &Server{queries: queries, pool: pool, devMode: cfg.devMode}
+	if !cfg.devMode {
+		srv.limits = newLimits(cfg.clientIPHeader)
+	}
+
+	// Never canceled: all four are safe to stop at any point, so they end with the process, after the
 	// open requests. A webhook that was being sent is sent again once its lease runs out, as after a crash.
 	background := context.Background()
 	go runRelay(background, pool)
 	go runWorkers(background, pool, newWebhookClient(cfg.devMode))
 	go runEvery(background, reconcileInterval, func(ctx context.Context) { logReconciliation(ctx, queries) })
+	go runEvery(background, databaseSizeInterval, func(ctx context.Context) { checkDatabaseSize(ctx, srv, maxDatabaseBytes) })
 
-	srv := &Server{queries: queries, pool: pool, devMode: cfg.devMode}
 	log.Printf("listening on %v", cfg.port)
 	if err := serveUntilSignal(newHTTPServer(":"+cfg.port, srv.routes())); err != nil {
 		log.Fatal(err)

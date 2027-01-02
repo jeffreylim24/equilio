@@ -14,7 +14,8 @@ import (
 type merchantHandler func(w http.ResponseWriter, r *http.Request, merchantID int64)
 
 // requireMerchant wraps next so it only runs for requests with a valid API key, sent as
-// "Authorization: Bearer <key>". A missing, malformed or unknown key gets a 401.
+// "Authorization: Bearer <key>". A missing, malformed or unknown key gets a 401, and too many
+// requests or writes by the merchant get a 429 with Retry-After.
 func (s *Server) requireMerchant(next merchantHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		const unauthorized = "missing or invalid API key"
@@ -36,6 +37,10 @@ func (s *Server) requireMerchant(next merchantHandler) http.HandlerFunc {
 			return
 		}
 
+		if err := s.limits.checkMerchant(merchantID, r.Method); err != nil {
+			sendFailure(w, "limit merchant", err)
+			return
+		}
 		next(w, r, merchantID)
 	}
 }
