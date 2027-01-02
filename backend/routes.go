@@ -10,7 +10,7 @@ const maxBodyBytes = 64 << 10
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
-	mux.HandleFunc("POST /merchants", s.handleCreateMerchant) // sign-up: the caller has no key yet
+	mux.HandleFunc("POST /merchants", s.limitSignUps(s.handleCreateMerchant)) // sign-up: the caller has no key yet
 	mux.HandleFunc("POST /accounts", s.requireMerchant(s.handleCreateAccount))
 	mux.HandleFunc("GET /accounts", s.requireMerchant(s.handleListAccounts))
 	mux.HandleFunc("GET /accounts/{id}", s.requireMerchant(s.handleGetAccountByID))
@@ -26,6 +26,6 @@ func (s *Server) routes() http.Handler {
 	// "test" because the money is simulated: no bank is involved.
 	mux.HandleFunc("POST /test/deposits", s.requireMerchant(s.handleCreateTestDeposit))
 	mux.HandleFunc("POST /test/withdrawals", s.requireMerchant(s.handleCreateTestWithdrawal))
-	// Around all of them, so that a new endpoint can't forget the limit.
-	return http.MaxBytesHandler(mux, maxBodyBytes)
+	// Around all of them, so that a new endpoint can't forget the limits.
+	return http.MaxBytesHandler(s.limitRequests(mux), maxBodyBytes)
 }

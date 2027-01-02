@@ -30,7 +30,9 @@ type serverProcess struct {
 	baseURL string
 	cmd     *osexec.Cmd
 	log     safeBuffer
-	devMode string // the server's DEV_MODE
+
+	devMode        string // the server's DEV_MODE
+	clientIPHeader string // the server's CLIENT_IP_HEADER
 }
 
 // safeBuffer is a bytes.Buffer that can be read while the server is still writing to it.
@@ -98,7 +100,7 @@ func (s *serverProcess) start(t *testing.T) {
 	s.log.Reset()
 	s.cmd = osexec.Command(s.binary)
 	s.cmd.Env = append(os.Environ(), "DATABASE_URL="+dbURL.String(), "PORT="+port,
-		"DEV_MODE="+s.devMode) // set even when empty, to override ours
+		"DEV_MODE="+s.devMode, "CLIENT_IP_HEADER="+s.clientIPHeader) // set even when empty, to override ours
 	s.cmd.Stdout, s.cmd.Stderr = &s.log, &s.log
 	if err := s.cmd.Start(); err != nil {
 		t.Fatalf("start server: %v", err)
@@ -326,6 +328,72 @@ func TestServer_Wiring(t *testing.T) {
 	// It has had those 5 seconds to check the ledger.
 	if got := server.log.String(); !strings.Contains(got, "ledger clean") {
 		t.Errorf("log = %q, want it to say ledger clean", got)
+	}
+}
+
+// signUp signs a merchant up on the real server, with clientIP in testIPHeader, and returns the status.
+func (s *serverProcess) signUp(t *testing.T, clientIP string) int {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, s.baseURL+"/merchants", strings.NewReader(`{"name": "Alice"}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set(testIPHeader, clientIP)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("sign up: %v", err)
+	}
+	res.Body.Close()
+	return res.StatusCode
+}
+
+// TestServer_Limits signs up six times on the real server, and then once from another address.
+func TestServer_Limits(t *testing.T) {
+	server := buildServer(t)
+	for _, tc := range []struct {
+		name                    string
+		devMode, clientIPHeader string
+		sixth, otherAddress     int
+	}{
+		{"header not trusted", "", "", http.StatusTooManyRequests, http.StatusTooManyRequests},
+		{"header trusted", "", testIPHeader, http.StatusTooManyRequests, http.StatusCreated},
+		{"dev mode", "true", testIPHeader, http.StatusCreated, http.StatusCreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetDB(t)
+			server.devMode, server.clientIPHeader = tc.devMode, tc.clientIPHeader
+			server.start(t)
+
+			for i := range 5 {
+				if got := server.signUp(t, "203.0.113.1"); got != http.StatusCreated {
+					t.Fatalf("sign-up %d: status = %d, want 201", i+1, got)
+				}
+			}
+			if got := server.signUp(t, "203.0.113.1"); got != tc.sixth {
+				t.Errorf("sign-up 6: status = %d, want %d", got, tc.sixth)
+			}
+			if got := server.signUp(t, "203.0.113.2"); got != tc.otherAddress {
+				t.Errorf("sign-up from another address: status = %d, want %d", got, tc.otherAddress)
+			}
+		})
+	}
+}
+
+// TestServer_DatabaseFull starts the real server on a database that says it holds exactly 4 GB. It
+// runs in dev mode, where the size is checked too.
+func TestServer_DatabaseFull(t *testing.T) {
+	resetDB(t)
+	t.Setenv("TEST_DATABASE_URL", fakeDatabaseSize(t, 4_294_967_296))
+	server := buildServer(t)
+	server.start(t)
+
+	// The first check runs beside the first requests.
+	deadline := time.Now().Add(5 * time.Second)
+	for server.signUp(t, "203.0.113.1") != http.StatusServiceUnavailable {
+		if time.Now().After(deadline) {
+			t.Fatalf("sign-ups still work after 5 seconds:\n%s", server.log.String())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
