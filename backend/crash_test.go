@@ -379,22 +379,47 @@ func TestServer_Limits(t *testing.T) {
 	}
 }
 
-// TestServer_DatabaseFull starts the real server on a database that says it holds exactly 4 GB. It
-// runs in dev mode, where the size is checked too.
+// TestServer_DatabaseFull starts the real server on a database that says it holds exactly 4 GB, and then
+// 4.5 GB. Both refuse sign-ups, and only the second pauses webhooks. It runs in dev mode, where the size is
+// checked too.
 func TestServer_DatabaseFull(t *testing.T) {
-	resetDB(t)
-	t.Setenv("TEST_DATABASE_URL", fakeDatabaseSize(t, 4_294_967_296))
 	server := buildServer(t)
-	server.start(t)
-
-	// The first check runs beside the first requests.
-	deadline := time.Now().Add(5 * time.Second)
-	for server.signUp(t, "203.0.113.1") != http.StatusServiceUnavailable {
-		if time.Now().After(deadline) {
-			t.Fatalf("sign-ups still work after 5 seconds:\n%s", server.log.String())
+	waitForServer := func(t *testing.T, what string, done func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !done(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("not within 5 seconds: %s\n%s", what, server.log.String())
+			}
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
+	start := func(t *testing.T, size int64) (alice db.Account) {
+		resetDB(t)
+		alice = createAccount(t, "Alice")
+		addEndpoint(t, alice, startMerchant(t, func(http.ResponseWriter, *http.Request) {}))
+		t.Setenv("TEST_DATABASE_URL", fakeDatabaseSize(t, size))
+		server.start(t)
+		// The first check runs beside the first requests.
+		waitForServer(t, "sign-ups refused", func() bool { return server.signUp(t, "203.0.113.1") == http.StatusServiceUnavailable })
+		return alice
+	}
+
+	t.Run("4 GB", func(t *testing.T) {
+		alice := start(t, 4_294_967_296)
+		seed(t, alice.ID, 100)
+		waitFor(t, countDelivered, 1)
+	})
+
+	t.Run("4.5 GB", func(t *testing.T) {
+		alice := start(t, 4_831_838_208)
+		waitForServer(t, "webhooks paused", func() bool { return strings.Contains(server.log.String(), "WEBHOOKS PAUSED") })
+		relayDeposits(t, alice)
+		seed(t, alice.ID, 100)
+
+		time.Sleep(loopPause * 3 / 2) // a loop that isn't paused looks once per loopPause
+		if unprocessed, delivered := queryInt(t, countUnprocessed), queryInt(t, countDelivered); unprocessed != 1 || delivered != 0 {
+			t.Errorf("%d events to relay and %d webhooks delivered, want 1 and 0", unprocessed, delivered)
+		}
+	})
 }
 
 // openTransfer is a transfer that the server can't finish until release is called.

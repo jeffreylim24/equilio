@@ -56,16 +56,16 @@ var (
 )
 
 // runWorkers sends deliveries with client, up to workerCount at a time, until ctx is canceled. Each
-// worker stays in one lane.
+// worker stays in one lane. While paused returns true, no new send begins.
 //
 // It can be stopped at any moment, even by a crash: the lease on an unfinished delivery runs out,
 // and another worker sends it again. So a merchant can get the same event more than once.
-func runWorkers(ctx context.Context, pool *pgxpool.Pool, client *http.Client) {
+func runWorkers(ctx context.Context, pool *pgxpool.Pool, client *http.Client, paused func() bool) {
 	var wg sync.WaitGroup
 	start := func(workers int, from lane) {
 		for range workers {
 			wg.Go(func() {
-				runLoop(ctx, "worker", func(ctx context.Context) (bool, error) {
+				runLoop(ctx, "worker", paused, func(ctx context.Context) (bool, error) {
 					return deliverNext(ctx, pool, client, from)
 				})
 			})

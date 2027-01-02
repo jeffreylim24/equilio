@@ -138,7 +138,7 @@ func TestRunRelay(t *testing.T) {
 		seed(t, alice.ID, 100)
 	}
 
-	startLoop(t, runRelay)
+	startLoop(t, runTestRelay)
 	waitFor(t, countUnprocessed, 0)
 
 	seed(t, alice.ID, 100)
@@ -158,7 +158,7 @@ func TestRunRelay_SurvivesFailure(t *testing.T) {
 
 	t.Run("fault", func(broken *testing.T) { // its own subtest, so the fault is repaired when it ends
 		failCommits(broken, "deliveries")
-		startLoop(t, runRelay) // the outer t: the relay keeps running after the repair
+		startLoop(t, runTestRelay) // the outer t: the relay keeps running after the repair
 		waitFor(broken, countTries, 1)
 		time.Sleep(loopPause / 4)
 		if tries := queryInt(broken, countTries); tries != 1 {

@@ -68,10 +68,12 @@ func main() {
 	// Never canceled: all four are safe to stop at any point, so they end with the process, after the
 	// open requests. A webhook that was being sent is sent again once its lease runs out, as after a crash.
 	background := context.Background()
-	go runRelay(background, pool)
-	go runWorkers(background, pool, newWebhookClient(cfg.devMode))
+	go runRelay(background, pool, srv.webhooksPaused.Load)
+	go runWorkers(background, pool, newWebhookClient(cfg.devMode), srv.webhooksPaused.Load)
 	go runEvery(background, reconcileInterval, func(ctx context.Context) { logReconciliation(ctx, queries) })
-	go runEvery(background, databaseSizeInterval, func(ctx context.Context) { checkDatabaseSize(ctx, srv, maxDatabaseBytes) })
+	go runEvery(background, databaseSizeInterval, func(ctx context.Context) {
+		checkDatabaseSize(ctx, srv, maxDatabaseBytes, webhookPauseBytes)
+	})
 
 	log.Printf("listening on %v", cfg.port)
 	if err := serveUntilSignal(newHTTPServer(":"+cfg.port, srv.routes())); err != nil {

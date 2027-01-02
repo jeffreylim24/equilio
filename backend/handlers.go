@@ -29,6 +29,9 @@ type Server struct {
 	limits *limits
 	// databaseFull is set while the database is too big to take more. See checkDatabaseSize.
 	databaseFull atomic.Bool
+	// webhooksPaused is set while it is so big that webhooks have to wait too. After a restart they run
+	// until the first check succeeds, which the room above webhookPauseBytes allows for.
+	webhooksPaused atomic.Bool
 }
 
 // sendJSON writes v as a JSON response with the given status code.

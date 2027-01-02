@@ -10,12 +10,12 @@ import (
 	"github.com/jeffreylim24/equilio/backend/db"
 )
 
-// runRelay handles events until ctx is canceled.
+// runRelay handles events until ctx is canceled, except while paused returns true.
 //
 // It can be stopped at any moment, even by a crash: an unfinished event stays unprocessed, and
 // the next relay to look picks it up.
-func runRelay(ctx context.Context, pool *pgxpool.Pool) {
-	runLoop(ctx, "relay", func(ctx context.Context) (bool, error) {
+func runRelay(ctx context.Context, pool *pgxpool.Pool, paused func() bool) {
+	runLoop(ctx, "relay", paused, func(ctx context.Context) (bool, error) {
 		return relayNextEvent(ctx, pool)
 	})
 }
