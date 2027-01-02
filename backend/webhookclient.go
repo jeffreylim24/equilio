@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -11,16 +12,43 @@ import (
 	"time"
 )
 
+const (
+	// maxResponseHeaderBytes is for all headers of an answer together. We only need its status, and Go's
+	// own limit of 10 MB can take over 150 MB of memory: one answer could crash a small server.
+	maxResponseHeaderBytes = 16 << 10
+	// clientReadBuffer also limits how much Go logs of what a server sends without being asked.
+	clientReadBuffer = 512
+
+	// An idle connection holds the server's certificates, and 100 of them (Go's default) took over 350 MB.
+	maxIdleConns    = 10
+	idleConnTimeout = 30 * time.Second
+)
+
 // errPrivateAddress is why a webhook to a private address is not sent.
 var errPrivateAddress = errors.New("address is not public")
 
 // newWebhookClient returns the HTTP client for calling merchants' servers. It refuses to connect
 // to private addresses, so that a merchant's URL can't be used to reach our own network. devMode
 // allows them, for a server on this machine.
+//
+// It also limits what a server can cost us, in memory and in log lines. What Go has no setting for is the
+// size of the server's certificates: up to about 4 MB of memory for each open connection, so few are kept
+// open. The caller needn't read the answer's body: closing it reads at most 256 KB more, in the background.
 func newWebhookClient(devMode bool) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// A proxy would do the connecting for us, and the check would only see the proxy's address.
 	transport.Proxy = nil
+	transport.MaxResponseHeaderBytes = maxResponseHeaderBytes
+	transport.ReadBufferSize = clientReadBuffer
+	transport.MaxIdleConns = maxIdleConns
+	transport.IdleConnTimeout = idleConnTimeout
+	// No HTTP/2: Go logs a line for every 9-byte frame of a type it doesn't know, without a limit, and keeps
+	// up to 1 MB for each idle connection. Nearly every server that offers HTTP/2 speaks HTTP/1.1 too.
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
+	// Protocols is only what we speak. This is what we offer, and the clone comes with HTTP/2 in it: a server
+	// that picked that would not understand us.
+	transport.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
 	if !devMode {
 		// The timeouts are the default transport's. Control runs on the resolved IP of every
 		// connection, so DNS can't give one answer to the check and another to the connection.

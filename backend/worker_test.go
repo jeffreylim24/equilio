@@ -2,10 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -687,6 +694,138 @@ func TestDeliverNext_RecordsAttempt(t *testing.T) {
 			checkAttempts(t, tc.want)
 		})
 	}
+}
+
+// TestDeliverNext_LimitsHeaders has merchants answer 200 with few or too many bytes of headers. Go's own
+// limit is 10 MB, which takes over 150 MB of memory to read: enough to crash the server.
+func TestDeliverNext_LimitsHeaders(t *testing.T) {
+	headers := func(size int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { w.Header().Set("Filler", strings.Repeat("x", size)) }
+	}
+	for _, tc := range []struct {
+		name                    string
+		handler                 http.HandlerFunc
+		wantStatus, wantAttempt string
+	}{
+		{"just under 16 KB", headers(16_000), "delivered", "1 200 null"},
+		{"just over 16 KB", headers(16_384), "pending", "1 null connection failed"},
+		{"20 early answers of 1 KB", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Filler", strings.Repeat("x", 1000))
+			for range 20 {
+				w.WriteHeader(http.StatusEarlyHints)
+			}
+			w.Header().Del("Filler")
+		}, "pending", "1 null connection failed"},
+	} {
+		httpURL := startMerchant(t, tc.handler)
+		httpsURL, httpsClient := startHTTPSMerchant(t, tc.handler)
+		for _, merchant := range []struct {
+			scheme, url string
+			client      *http.Client
+		}{{"http", httpURL, testClient()}, {"https", httpsURL, httpsClient}} {
+			t.Run(tc.name+" over "+merchant.scheme, func(t *testing.T) {
+				createDeliveries(t, merchant.url)
+
+				if found, _ := deliverNext(t.Context(), testPool, merchant.client, anyLane); !found {
+					t.Error("deliverNext found nothing to send")
+				}
+
+				checkDeliveryStatus(t, tc.wantStatus)
+				checkAttempts(t, tc.wantAttempt)
+				checkNothingToClaim(t) // a retry has to wait
+				if tc.wantStatus == "pending" {
+					makeDue(t)
+					claim(t, db.New(testPool), 1)
+				}
+			})
+		}
+	}
+}
+
+// TestDeliverNext_EndlessBody has a merchant answer 200 with a body that never ends. Only the status
+// counts, so the worker must not wait for the rest.
+func TestDeliverNext_EndlessBody(t *testing.T) {
+	createDeliveries(t, startMerchant(t, func(w http.ResponseWriter, _ *http.Request) {
+		for chunk := make([]byte, 64<<10); ; {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+
+	start := time.Now()
+	if found, err := deliverNext(t.Context(), testPool, testClient(), anyLane); !found || err != nil {
+		t.Errorf("deliverNext = %t, %v, want true and no error", found, err)
+	}
+
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("took %v, want it not to read the body", took)
+	}
+	checkDeliveryStatus(t, "delivered")
+}
+
+// TestWorkerLog_MerchantsText has merchants put a fake alarm in every text of theirs that an error can
+// repeat. Each failure must be one short line in the log, and the alarm can't begin one.
+func TestWorkerLog_MerchantsText(t *testing.T) {
+	const alarm = "\n2027/01/01 00:00:00 LEDGER PROBLEM: fake"
+	badCertificate, strict := startMerchantNamed(t, "shop.example"+alarm)
+
+	for _, tc := range []struct {
+		name   string
+		url    string
+		client *http.Client
+		want   string
+	}{
+		{"status text", startMerchant(t, answerRaw(t, "HTTP/1.1 500 LEDGER PROBLEM: fake\r\nContent-Length: 0\r\n\r\n")),
+			testClient(), "merchant answered 500\n"},
+		{"not HTTP", startMerchant(t, answerRaw(t, strings.Repeat("\x00", 10_000)+"\r\n\r\n")), testClient(), "malformed HTTP"},
+		{"certificate", badCertificate, strict, "certificate is valid for"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			createDeliveries(t, tc.url)
+			logged := captureLog(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			runLoop(ctx, "worker", func(context.Context) (bool, error) {
+				defer cancel() // once is enough
+				return deliverNext(t.Context(), testPool, tc.client, anyLane)
+			})
+
+			got := logged.String()
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("log = %.300q, want it to say %q", got, tc.want)
+			}
+			if lines := strings.Count(got, "\n"); lines != 1 || len(got) > 1000 {
+				t.Errorf("log has %d lines and %d bytes, want 1 line of at most 1,000: %.300q", lines, len(got), got)
+			}
+		})
+	}
+}
+
+// startMerchantNamed runs an HTTPS server whose certificate, signed by nobody, is for name. It returns a
+// URL with another name, and a webhook client that checks certificates in Go, as on Linux, and not with
+// the help of macOS.
+func startMerchantNamed(t *testing.T, name string) (url string, client *http.Client) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{name}, NotAfter: time.Now().Add(time.Hour)}
+	certificate, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{certificate}, PrivateKey: key}}}
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // it would log that the client hung up
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	client = testClient()
+	trustOnly(client, x509.NewCertPool())
+	return strings.Replace(srv.URL, "127.0.0.1", "localhost", 1), client
 }
 
 // TestDeliverNext_RecordsUnusableURL has a URL that no request can be made for, so nobody answered.
