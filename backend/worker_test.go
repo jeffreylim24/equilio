@@ -48,7 +48,7 @@ func relayDeposits(t *testing.T, accounts ...db.Account) {
 // claim claims the next delivery for 30 seconds and checks which one it got.
 func claim(t *testing.T, q *db.Queries, wantID int64) db.ClaimNextDeliveryRow {
 	t.Helper()
-	delivery, err := q.ClaimNextDelivery(t.Context(), 30)
+	delivery, err := q.ClaimNextDelivery(t.Context(), db.ClaimNextDeliveryParams{LeaseSeconds: 30})
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
@@ -61,7 +61,7 @@ func claim(t *testing.T, q *db.Queries, wantID int64) db.ClaimNextDeliveryRow {
 // checkNothingToClaim checks that no delivery is free.
 func checkNothingToClaim(t *testing.T) {
 	t.Helper()
-	delivery, err := db.New(testPool).ClaimNextDelivery(t.Context(), 30)
+	delivery, err := db.New(testPool).ClaimNextDelivery(t.Context(), db.ClaimNextDeliveryParams{LeaseSeconds: 30})
 	if !errors.Is(err, pgx.ErrNoRows) {
 		t.Errorf("claimed delivery %d (error %v), want none to be free", delivery.ID, err)
 	}
@@ -132,7 +132,7 @@ func TestClaimNextDelivery_SkipsLockedRow(t *testing.T) {
 	// Fail instead of hanging if the claim waits for the other worker.
 	ctx, cancel := context.WithTimeout(t.Context(), loopPause)
 	defer cancel()
-	delivery, err := db.New(testPool).ClaimNextDelivery(ctx, 30)
+	delivery, err := db.New(testPool).ClaimNextDelivery(ctx, db.ClaimNextDeliveryParams{LeaseSeconds: 30})
 	if err != nil || delivery.ID != 2 {
 		t.Errorf("claimed delivery %d (error %v), want 2", delivery.ID, err)
 	}
@@ -175,7 +175,9 @@ func TestClaimNextDelivery_AllAtOnce(t *testing.T) {
 				var errs [urls]error
 				var wg sync.WaitGroup
 				for i := range urls {
-					wg.Go(func() { _, errs[i] = db.New(testPool).ClaimNextDelivery(t.Context(), 30) })
+					wg.Go(func() {
+						_, errs[i] = db.New(testPool).ClaimNextDelivery(t.Context(), db.ClaimNextDeliveryParams{LeaseSeconds: 30})
+					})
 				}
 				wg.Wait()
 
@@ -260,6 +262,90 @@ func TestClaimNextDelivery_CrashedSendComesFirst(t *testing.T) {
 	claim(t, db.New(testPool), 2)
 }
 
+// claimAll claims as the workers of a lane do until nothing is left for them, and returns the URLs in
+// the order they came.
+func claimAll(t *testing.T, q *db.Queries, from lane) (urls []string) {
+	t.Helper()
+	for {
+		delivery, err := q.ClaimNextDelivery(t.Context(), db.ClaimNextDeliveryParams{
+			SkipNew:      from.skipNew,
+			SkipSlow:     from.skipSlow,
+			LeaseSeconds: 30,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return urls
+		}
+		if err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		urls = append(urls, delivery.Url)
+	}
+}
+
+// makeProven makes a URL look registered 10 minutes ago, so that it isn't new any more.
+func makeProven(t *testing.T, url string) {
+	t.Helper()
+	exec(t, "UPDATE webhook_endpoints SET created_at = now() - interval '10 minutes' WHERE url = $1", url)
+}
+
+// TestClaimNextDelivery_Lanes gives Alice a URL of each kind. The quickest comes last, so that a worker
+// that should skip the others would take them first.
+func TestClaimNextDelivery_Lanes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		from lane
+		want []string
+	}{
+		{"express", expressLane, []string{"proven"}},
+		{"newcomer", newcomerLane, []string{"new", "proven"}},
+		{"any", anyLane, []string{"new and slow", "slow", "new", "proven"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			createDeliveries(t, "new and slow", "slow", "new", "proven")
+			setSlowFor(t, "new and slow", time.Minute)
+			setSlowFor(t, "slow", time.Minute)
+			makeProven(t, "slow")
+			makeProven(t, "proven")
+
+			if got := claimAll(t, db.New(testPool), tc.from); !slices.Equal(got, tc.want) {
+				t.Errorf("claimed %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestClaimNextDelivery_ExpressFrom uses one transaction, in which now() stands still, to claim a
+// microsecond before a URL stops being slow or new, and exactly then.
+func TestClaimNextDelivery_ExpressFrom(t *testing.T) {
+	for _, tc := range []struct{ name, tooEarly, inTime string }{
+		{"no longer slow", "slow_until = now() + interval '1 microsecond'", "slow_until = now()"},
+		{"no longer new", "created_at = now() - interval '10 minutes' + interval '1 microsecond'", "created_at = now() - interval '10 minutes'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			createDeliveries(t, "alice-shop")
+			makeProven(t, "alice-shop")
+			tx, err := testPool.Begin(t.Context())
+			if err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			defer tx.Rollback(context.Background())
+			claimAfter := func(change string) []string {
+				if _, err := tx.Exec(t.Context(), "UPDATE webhook_endpoints SET "+change); err != nil {
+					t.Fatalf("set %s: %v", change, err)
+				}
+				return claimAll(t, db.New(tx), expressLane)
+			}
+
+			if got := claimAfter(tc.tooEarly); got != nil {
+				t.Errorf("claimed %q a microsecond early, want nothing", got)
+			}
+			if got := claimAfter(tc.inTime); !slices.Equal(got, []string{"alice-shop"}) {
+				t.Errorf("claimed %q in time, want alice-shop", got)
+			}
+		})
+	}
+}
+
 // TestLease_OldWorkerCantFinish lets a lease run out, as after a crash, and gives the delivery to
 // a second worker. If the first one was only slow, it must not be able to change it any more.
 func TestLease_OldWorkerCantFinish(t *testing.T) {
@@ -273,7 +359,7 @@ func TestLease_OldWorkerCantFinish(t *testing.T) {
 	markDelivered(t, oldClaim, 0)
 	for _, attempts := range []int32{1, maxAttempts} { // one schedules a retry, the other gives up
 		oldClaim.Attempts = attempts
-		rows, err := recordResult(t.Context(), testPool, oldClaim, http.StatusInternalServerError, errors.New("merchant failed"))
+		rows, err := recordResult(t.Context(), testPool, oldClaim, http.StatusInternalServerError, errors.New("merchant failed"), 0)
 		if rows != 0 || err != nil {
 			t.Errorf("old worker's failure on attempt %d changed %d rows (error %v), want 0", attempts, rows, err)
 		}
@@ -288,13 +374,15 @@ func TestLease_OldWorkerCantFinish(t *testing.T) {
 }
 
 // TestRecordResult_OldWorkerWritesNoAttempt has a worker answer after its lease ran out and another
-// claimed the delivery. Only the second one's attempt counts, so only that one may be kept.
+// claimed the delivery. Only the second one's attempt counts, so only that one may be kept. The old one
+// was slow, which isn't kept either.
 func TestRecordResult_OldWorkerWritesNoAttempt(t *testing.T) {
 	createDeliveries(t, "alice-shop")
 	q := db.New(testPool)
 	oldClaim := claim(t, q, 1)
 	expireLeases(t)
 	newClaim := claim(t, q, 1)
+	setSlowFor(t, "alice-shop", 5*time.Minute)
 
 	for _, tc := range []struct {
 		status  int
@@ -303,40 +391,141 @@ func TestRecordResult_OldWorkerWritesNoAttempt(t *testing.T) {
 		{http.StatusOK, nil},
 		{http.StatusInternalServerError, errors.New("merchant failed")},
 	} {
-		rows, err := recordResult(t.Context(), testPool, oldClaim, tc.status, tc.sendErr)
+		rows, err := recordResult(t.Context(), testPool, oldClaim, tc.status, tc.sendErr, slowSend)
 		if rows != 0 || err != nil {
 			t.Errorf("old worker's %d changed %d rows (error %v), want 0", tc.status, rows, err)
 		}
 	}
 	checkAttempts(t)
+	checkSlowFor(t, 5*time.Minute)
 
-	rows, err := recordResult(t.Context(), testPool, newClaim, http.StatusOK, nil)
+	rows, err := recordResult(t.Context(), testPool, newClaim, http.StatusOK, nil, 0)
 	if rows != 1 || err != nil {
 		t.Errorf("new worker's result changed %d rows (error %v), want 1", rows, err)
 	}
 	checkAttempts(t, "2 200 null")
 }
 
-// TestRecordResult_Atomic makes each of the two writes fail at COMMIT in turn. The other must not
-// stay behind: a delivery without its attempt, or an attempt that is made again under the same number.
+// TestRecordResult_Atomic makes each of the three writes of a slow send fail at COMMIT in turn. The
+// others must not stay behind: a delivery without its attempt, an attempt that is made again under the
+// same number, or a URL that counts as slow for a send that was never recorded.
 func TestRecordResult_Atomic(t *testing.T) {
 	for _, tc := range []struct{ write, table string }{
 		{"INSERT", "delivery_attempts"},
 		{"UPDATE", "deliveries"},
+		{"UPDATE", "webhook_endpoints"},
 	} {
 		t.Run(tc.table, func(t *testing.T) {
 			createDeliveries(t, "alice-shop")
 			delivery := claim(t, db.New(testPool), 1)
+			setSlowFor(t, "alice-shop", 5*time.Minute)
 			failCommitsAfter(t, tc.write, tc.table)
 
-			if _, err := recordResult(t.Context(), testPool, delivery, http.StatusOK, nil); err == nil {
+			if _, err := recordResult(t.Context(), testPool, delivery, http.StatusOK, nil, slowSend); err == nil {
 				t.Error("recordResult succeeded, want an error")
 			}
 
 			checkDeliveryStatus(t, "processing")
 			checkAttempts(t)
+			checkSlowFor(t, 5*time.Minute)
 		})
 	}
+}
+
+// slowSend is a send just long enough to make its URL count as slow.
+const slowSend = time.Second + time.Nanosecond
+
+// setSlowFor makes a URL count as slow for d from now. With 0 it isn't slow.
+func setSlowFor(t *testing.T, url string, d time.Duration) {
+	t.Helper()
+	exec(t, "UPDATE webhook_endpoints SET slow_until = now() + make_interval(secs => $2) WHERE url = $1", url, d.Seconds())
+}
+
+// checkSlowFor checks that the URL with ID 1 counts as slow for d from now, less the few seconds that
+// the test has taken.
+func checkSlowFor(t *testing.T, d time.Duration) {
+	t.Helper()
+	got := queryInt(t, "SELECT ceil(extract(epoch FROM slow_until - now()))::int FROM webhook_endpoints WHERE id = 1")
+	if want := int(d.Seconds()); got > want || got < want-10 {
+		t.Errorf("URL counts as slow for %d more seconds, want about %d", got, want)
+	}
+}
+
+// TestRecordResult_SlowURL records sends to a URL that counts as slow for 5 more minutes. Only one that
+// took over a second starts the 10 minutes again, and a quick one must not end them early: a URL that
+// hangs every other time would then keep coming back to the lanes that skip slow ones.
+func TestRecordResult_SlowURL(t *testing.T) {
+	failed := errors.New("merchant failed")
+	for _, tc := range []struct {
+		name    string
+		status  int
+		sendErr error
+		took    time.Duration
+		want    time.Duration
+	}{
+		{"slow success", http.StatusOK, nil, slowSend, 10 * time.Minute},
+		{"slow failure", http.StatusInternalServerError, failed, slowSend, 10 * time.Minute},
+		{"success in exactly a second", http.StatusOK, nil, time.Second, 5 * time.Minute},
+		{"failure in exactly a second", http.StatusInternalServerError, failed, time.Second, 5 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			createDeliveries(t, "alice-shop", "alice-books")
+			delivery := claim(t, db.New(testPool), 1)
+			setSlowFor(t, "alice-shop", 5*time.Minute)
+			setSlowFor(t, "alice-books", 0)
+
+			rows, err := recordResult(t.Context(), testPool, delivery, tc.status, tc.sendErr, tc.took)
+			if rows != 1 || err != nil {
+				t.Errorf("recordResult = %d, %v, want 1 and no error", rows, err)
+			}
+
+			checkSlowFor(t, tc.want)
+			if n := queryInt(t, "SELECT count(*) FROM webhook_endpoints WHERE slow_until > now()"); n != 1 {
+				t.Errorf("%d URLs count as slow, want only alice-shop", n)
+			}
+		})
+	}
+}
+
+// TestRecordResult_DuringDisable records a slow send while its URL is being switched off, which has
+// locked the URL but not its deliveries yet. Recording must wait for the URL before it locks the
+// delivery, or each would hold what the other needs.
+func TestRecordResult_DuringDisable(t *testing.T) {
+	createDeliveries(t, "alice-shop")
+	delivery := claim(t, db.New(testPool), 1)
+	setSlowFor(t, "alice-shop", 5*time.Minute)
+	disabling, err := testPool.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer disabling.Rollback(context.Background())
+	if err := db.New(disabling).DisableWebhookEndpoint(t.Context(), 1); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+
+	type result struct {
+		rows int64
+		err  error
+	}
+	recorded := make(chan result, 1)
+	go func() {
+		rows, err := recordResult(t.Context(), testPool, delivery, http.StatusOK, nil, slowSend)
+		recorded <- result{rows, err}
+	}()
+	waitFor(t, waitingOnLock("UPDATE webhook_endpoints"), 1)
+	if err := db.New(disabling).CancelDeliveries(t.Context(), 1); err != nil {
+		t.Fatalf("cancel deliveries: %v", err)
+	}
+	if err := disabling.Commit(t.Context()); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	if got := <-recorded; got.rows != 0 || got.err != nil {
+		t.Errorf("recordResult = %d, %v, want 0 and no error", got.rows, got.err)
+	}
+	checkDeliveryStatus(t, "canceled")
+	checkAttempts(t)
+	checkSlowFor(t, 5*time.Minute)
 }
 
 // TestDeliveries_ProcessingNeedsLease uses direct SQL, because the claim always sets a lease.
@@ -384,7 +573,7 @@ func TestDeliverNext_SendsEvent(t *testing.T) {
 	})
 	createDeliveries(t, url)
 
-	found, err := deliverNext(t.Context(), testPool, testClient())
+	found, err := deliverNext(t.Context(), testPool, testClient(), anyLane)
 	if !found || err != nil {
 		t.Fatalf("deliverNext = %t, %v, want true and no error", found, err)
 	}
@@ -411,7 +600,7 @@ func TestDeliverNext_SendsEvent(t *testing.T) {
 	}
 	checkDeliveryStatus(t, "delivered")
 
-	if found, err := deliverNext(t.Context(), testPool, testClient()); found || err != nil {
+	if found, err := deliverNext(t.Context(), testPool, testClient(), anyLane); found || err != nil {
 		t.Errorf("second deliverNext = %t, %v, want nothing left to send", found, err)
 	}
 }
@@ -439,7 +628,7 @@ func TestDeliverNext_NotDelivered(t *testing.T) {
 			client := testClient()
 			client.Timeout = 200 * time.Millisecond // the real one would make this test slow
 
-			found, err := deliverNext(t.Context(), testPool, client)
+			found, err := deliverNext(t.Context(), testPool, client, anyLane)
 			if !found || err == nil {
 				t.Errorf("deliverNext = %t, %v, want true and an error", found, err)
 			}
@@ -497,7 +686,7 @@ func TestDeliverNext_RecordsAttempt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			createDeliveries(t, startMerchant(t, tc.handler))
 
-			if found, _ := deliverNext(t.Context(), testPool, tc.client); !found {
+			if found, _ := deliverNext(t.Context(), testPool, tc.client, anyLane); !found {
 				t.Error("deliverNext found nothing to send")
 			}
 
@@ -511,7 +700,7 @@ func TestDeliverNext_RecordsAttempt(t *testing.T) {
 func TestDeliverNext_RecordsUnusableURL(t *testing.T) {
 	createDeliveries(t, "http://127.0.0.1/\x7f")
 
-	if found, err := deliverNext(t.Context(), testPool, testClient()); !found || err == nil {
+	if found, err := deliverNext(t.Context(), testPool, testClient(), anyLane); !found || err == nil {
 		t.Errorf("deliverNext = %t, %v, want true and an error", found, err)
 	}
 
@@ -527,7 +716,7 @@ func TestDeliverNext_ClaimFails(t *testing.T) {
 		"ALTER TABLE deliveries ADD CONSTRAINT test_block_claim CHECK (status <> 'processing')",
 		"ALTER TABLE deliveries DROP CONSTRAINT test_block_claim")
 
-	if found, err := deliverNext(t.Context(), testPool, testClient()); found || err == nil {
+	if found, err := deliverNext(t.Context(), testPool, testClient(), anyLane); found || err == nil {
 		t.Errorf("deliverNext = %t, %v, want false and an error", found, err)
 	}
 
@@ -547,14 +736,14 @@ func TestDeliverNext_MarkFails(t *testing.T) {
 		injectFault(t,
 			"ALTER TABLE deliveries ADD CONSTRAINT test_block_mark CHECK (status <> 'delivered')",
 			"ALTER TABLE deliveries DROP CONSTRAINT test_block_mark")
-		if found, err := deliverNext(t.Context(), testPool, testClient()); found || err == nil {
+		if found, err := deliverNext(t.Context(), testPool, testClient(), anyLane); found || err == nil {
 			t.Errorf("deliverNext = %t, %v, want false and an error", found, err)
 		}
 		checkDeliveryStatus(t, "processing")
 	})
 
 	expireLeases(t)
-	if _, err := deliverNext(t.Context(), testPool, testClient()); err != nil {
+	if _, err := deliverNext(t.Context(), testPool, testClient(), anyLane); err != nil {
 		t.Errorf("deliverNext after the repair: %v", err)
 	}
 	checkDeliveryStatus(t, "delivered")
@@ -572,7 +761,7 @@ func TestDeliverNext_ScheduleFails(t *testing.T) {
 		injectFault(t,
 			"ALTER TABLE deliveries ADD CONSTRAINT test_block_retry CHECK (status <> 'pending') NOT VALID",
 			"ALTER TABLE deliveries DROP CONSTRAINT test_block_retry")
-		if found, err := deliverNext(t.Context(), testPool, testClient()); found || err == nil {
+		if found, err := deliverNext(t.Context(), testPool, testClient(), anyLane); found || err == nil {
 			t.Errorf("deliverNext = %t, %v, want false and an error", found, err)
 		}
 	})
@@ -632,7 +821,7 @@ func TestDeliverNext_ErrorHidesURL(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			createDeliveries(t, tc.url+"/path-secret?key=query-secret")
 
-			_, err := deliverNext(t.Context(), testPool, tc.client)
+			_, err := deliverNext(t.Context(), testPool, tc.client, anyLane)
 
 			if err == nil {
 				t.Fatal("deliverNext succeeded, want an error")
@@ -648,6 +837,56 @@ func TestDeliverNext_ErrorHidesURL(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDeliverNext_MeasuresSend checks that the time a send takes reaches recordResult, by sending to a
+// URL that doesn't answer and to one that fails at once.
+func TestDeliverNext_MeasuresSend(t *testing.T) {
+	impatient := testClient()
+	impatient.Timeout = 1100 * time.Millisecond // just over what counts as slow
+
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+		want    time.Duration
+	}{
+		{"no answer in time", neverAnswer, 10 * time.Minute},
+		{"quick failure", answer500, 5 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url := startMerchant(t, tc.handler)
+			createDeliveries(t, url)
+			setSlowFor(t, url, 5*time.Minute)
+
+			if found, err := deliverNext(t.Context(), testPool, impatient, anyLane); !found || err == nil {
+				t.Errorf("deliverNext = %t, %v, want true and an error", found, err)
+			}
+
+			checkSlowFor(t, tc.want)
+		})
+	}
+}
+
+// TestDeliverNext_NewURLHangsOnce sends to a new URL that doesn't answer. That marks it, so its next
+// delivery is left to the workers that take any URL.
+func TestDeliverNext_NewURLHangsOnce(t *testing.T) {
+	resetDB(t)
+	bob := createAccount(t, "Bob")
+	url := startMerchant(t, neverAnswer)
+	addEndpoint(t, bob, url)
+	relayDeposits(t, bob, bob)
+	impatient := testClient()
+	impatient.Timeout = 1100 * time.Millisecond // just over what counts as slow
+
+	if found, err := deliverNext(t.Context(), testPool, impatient, newcomerLane); !found || err == nil {
+		t.Errorf("deliverNext = %t, %v, want true and an error", found, err)
+	}
+
+	q := db.New(testPool)
+	if got := claimAll(t, q, newcomerLane); got != nil {
+		t.Errorf("newcomer workers claimed %q again, want nothing", got)
+	}
+	claim(t, q, 2)
 }
 
 func TestRetryWait(t *testing.T) {
@@ -678,7 +917,7 @@ func TestDeliverNext_SpreadsRetries(t *testing.T) {
 	exec(t, "UPDATE deliveries SET attempts = 2")
 
 	for range urls {
-		deliverNext(t.Context(), testPool, testClient())
+		deliverNext(t.Context(), testPool, testClient(), anyLane)
 	}
 
 	shortest := queryInt(t, "SELECT ceil(extract(epoch FROM min(next_attempt_at) - now()))::int FROM deliveries")
@@ -697,11 +936,11 @@ func TestDeliverNext_GivesUp(t *testing.T) {
 	createDeliveries(t, startMerchant(t, answer500))
 	exec(t, "UPDATE deliveries SET attempts = 21")
 
-	deliverNext(t.Context(), testPool, testClient())
+	deliverNext(t.Context(), testPool, testClient(), anyLane)
 	checkDeliveryStatus(t, "pending")
 
 	makeDue(t)
-	deliverNext(t.Context(), testPool, testClient())
+	deliverNext(t.Context(), testPool, testClient(), anyLane)
 	checkDeliveryStatus(t, "failed")
 
 	makeDue(t)
@@ -726,7 +965,7 @@ func TestDeliverNext_RejectedMessageStepsAside(t *testing.T) {
 	}
 
 	for range 2 {
-		deliverNext(t.Context(), testPool, testClient())
+		deliverNext(t.Context(), testPool, testClient(), anyLane)
 	}
 
 	checkDeliveryStatus(t, "pending")
@@ -759,9 +998,10 @@ func TestRunWorkers_SlowMerchant(t *testing.T) {
 }
 
 // TestRunWorkers_ManySlowURLs has more URLs that never answer than there are workers, each with a
-// backlog older than Alice's delivery. Hers must get through before that is cleared, which would take
-// 7 seconds (360 sends of 200 ms, 10 at a time), longer than waitFor allows. This doesn't show that
-// she keeps her speed: with all workers busy, she gets one webhook per round.
+// backlog older than Alice's delivery. A send of 200 ms doesn't count as slow, so they share their lanes
+// with Alice, whose URL is new too, and only the turns help her. Hers must get through before the backlog
+// is cleared, which would take over 7 seconds (360 sends, at most 10 at a time), longer than waitFor
+// allows.
 func TestRunWorkers_ManySlowURLs(t *testing.T) {
 	resetDB(t)
 	slow := startFakeMerchant(t)
@@ -785,4 +1025,52 @@ func TestRunWorkers_ManySlowURLs(t *testing.T) {
 	})
 
 	waitFor(t, "SELECT count(*) FROM deliveries WHERE status = 'delivered'", 1) // Alice's
+}
+
+// TestRunWorkers_Lanes has more URLs that never answer than there are workers, each with a backlog, and
+// every send to them takes the real 10 seconds. All of Alice's webhooks must arrive within waitFor's 5
+// seconds: with only turns, she gets one per round. The silent URLs must keep the workers that may take
+// them busy, and no others. In the last case that is all ten: until a URL has hung once, nobody knows.
+func TestRunWorkers_Lanes(t *testing.T) {
+	markSlow := func(t *testing.T, url string) {
+		makeProven(t, url) // or express workers would already skip it for being new
+		setSlowFor(t, url, time.Minute)
+	}
+	leaveNew := func(*testing.T, string) {}
+	for _, tc := range []struct {
+		name              string
+		prepareSilent     func(t *testing.T, url string)
+		prepareAlice      func(t *testing.T, url string)
+		webhooks, silents int // for Alice, and being sent to silent URLs
+	}{
+		{"proven URL, silent ones marked slow", markSlow, makeProven, 50, 3},
+		{"new URL, silent ones marked slow", markSlow, leaveNew, 20, 3},
+		{"proven URL, silent ones new", leaveNew, makeProven, 50, 6},
+		{"nothing for Alice, silent ones proven", makeProven, makeProven, 0, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetDB(t)
+			silent := startFakeMerchant(t)
+			silent.hang.Store(true)
+			for i := range 4 {
+				account := createAccount(t, fmt.Sprintf("Silent-%d", i))
+				for j := range 3 {
+					url := fmt.Sprintf("%s/%d/%d", silent.url, i, j)
+					addEndpoint(t, account, url)
+					tc.prepareSilent(t, url)
+				}
+				relayDeposits(t, slices.Repeat([]db.Account{account}, 3)...)
+			}
+			alice := createAccount(t, "Alice")
+			healthy := startFakeMerchant(t)
+			addEndpoint(t, alice, healthy.url)
+			tc.prepareAlice(t, healthy.url)
+			relayDeposits(t, slices.Repeat([]db.Account{alice}, tc.webhooks)...)
+
+			startLoop(t, runTestWorkers)
+
+			waitFor(t, "SELECT count(*) FROM deliveries WHERE status = 'delivered'", tc.webhooks)
+			waitFor(t, "SELECT count(*) FROM deliveries WHERE status = 'processing'", tc.silents)
+		})
+	}
 }

@@ -11,6 +11,8 @@ CREATE TABLE webhook_endpoints (
   -- URLs take turns, and the one tried longest ago goes next. A new one starts at the back: if it
   -- started at the front, a merchant could always go first by replacing their URL.
   last_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- The URL counts as slow until this time, which a slow send sets.
+  slow_until    TIMESTAMPTZ NOT NULL DEFAULT now(),
   -- Anyone could forge a signature made with an empty or guessable secret.
   CONSTRAINT secret_long_enough CHECK (length(secret) >= 32)
 );

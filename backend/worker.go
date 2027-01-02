@@ -22,7 +22,14 @@ import (
 )
 
 const (
-	workerCount = 10
+	// How many workers each lane has.
+	expressWorkers  = 4
+	newcomerWorkers = 3
+	anyWorkers      = 3
+	workerCount     = expressWorkers + newcomerWorkers + anyWorkers
+
+	// A send that takes longer than slowAfter makes its URL count as slow for a while, whatever the answer.
+	slowAfter   = time.Second
 	sendTimeout = 10 * time.Second
 	// leaseDuration must be well over sendTimeout, or a second worker would send a delivery that
 	// the first is still waiting on.
@@ -35,31 +42,54 @@ const (
 	longestWait = 6 * time.Hour
 )
 
-// runWorkers sends deliveries with client, up to workerCount at a time, until ctx is canceled.
+// A lane says which URLs its workers skip: new ones, and those that were slow lately (see
+// ClaimNextDelivery). However many URLs are known to be slow, they keep only anyWorkers busy.
+//
+// Workers help with quicker URLs than their own lane is for, but never with slower ones, not even when
+// idle. A worker that looks free would then be stuck for sendTimeout just when a quick URL needs it.
+type lane struct{ skipNew, skipSlow bool }
+
+var (
+	expressLane  = lane{skipNew: true, skipSlow: true}
+	newcomerLane = lane{skipSlow: true}
+	anyLane      = lane{}
+)
+
+// runWorkers sends deliveries with client, up to workerCount at a time, until ctx is canceled. Each
+// worker stays in one lane.
 //
 // It can be stopped at any moment, even by a crash: the lease on an unfinished delivery runs out,
 // and another worker sends it again. So a merchant can get the same event more than once.
 func runWorkers(ctx context.Context, pool *pgxpool.Pool, client *http.Client) {
 	var wg sync.WaitGroup
-	for range workerCount {
-		wg.Go(func() {
-			runLoop(ctx, "worker", func(ctx context.Context) (bool, error) {
-				return deliverNext(ctx, pool, client)
+	start := func(workers int, from lane) {
+		for range workers {
+			wg.Go(func() {
+				runLoop(ctx, "worker", func(ctx context.Context) (bool, error) {
+					return deliverNext(ctx, pool, client, from)
+				})
 			})
-		})
+		}
 	}
+	start(expressWorkers, expressLane)
+	start(newcomerWorkers, newcomerLane)
+	start(anyWorkers, anyLane)
 	wg.Wait()
 }
 
-// deliverNext claims the next delivery that is due, sends it, and records the attempt. It returns
-// false if none was due or the database failed.
+// deliverNext claims the next delivery that is due and not skipped by the lane from, sends it, and
+// records the attempt. It returns false if there was none or the database failed.
 //
 // If sending fails it returns true and the error, with a retry scheduled unless that was the last
 // attempt. If recording fails, the delivery is sent again once the lease runs out.
-func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client) (bool, error) {
+func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client, from lane) (bool, error) {
 	// No transaction around all this: it would hold a database connection for as long as the
 	// merchant's server takes to answer, and slow servers could use up the pool.
-	delivery, err := db.New(pool).ClaimNextDelivery(ctx, leaseDuration.Seconds())
+	delivery, err := db.New(pool).ClaimNextDelivery(ctx, db.ClaimNextDeliveryParams{
+		SkipNew:      from.skipNew,
+		SkipSlow:     from.skipSlow,
+		LeaseSeconds: leaseDuration.Seconds(),
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -67,8 +97,9 @@ func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client) (
 		return false, fmt.Errorf("claim next delivery: %w", err)
 	}
 
+	start := time.Now()
 	status, sendErr := sendWebhook(ctx, client, delivery)
-	rows, err := recordResult(ctx, pool, delivery, status, sendErr)
+	rows, err := recordResult(ctx, pool, delivery, status, sendErr, time.Since(start))
 	if err != nil {
 		return false, fmt.Errorf("record result of delivery %d (send error: %v): %w", delivery.ID, sendErr, err)
 	}
@@ -82,10 +113,11 @@ func deliverNext(ctx context.Context, pool *pgxpool.Pool, client *http.Client) (
 }
 
 // recordResult finishes an attempt: it moves the delivery on (see finishAttempt) and adds the attempt
-// to its history, both or neither. status is the merchant's answer, or 0 if there was none or its
-// status couldn't be read (see errBadRedirect). It returns 0, and writes nothing, if another worker
-// has claimed the delivery since or its URL has been switched off.
-func recordResult(ctx context.Context, pool *pgxpool.Pool, delivery db.ClaimNextDeliveryRow, status int, sendErr error) (int64, error) {
+// to its history, and if the send took longer than slowAfter it marks the URL as slow: all or nothing.
+// status is the merchant's answer, or 0 if there was none or its status couldn't be read (see
+// errBadRedirect). It returns 0, and writes nothing, if another worker has claimed the delivery since
+// or its URL has been switched off.
+func recordResult(ctx context.Context, pool *pgxpool.Pool, delivery db.ClaimNextDeliveryRow, status int, sendErr error, took time.Duration) (int64, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin: %w", err)
@@ -93,8 +125,13 @@ func recordResult(ctx context.Context, pool *pgxpool.Pool, delivery db.ClaimNext
 	defer tx.Rollback(ctx)
 	q := db.New(tx)
 
-	// This locks the delivery. Don't lock its URL here too: a claim locks the URL first, so the two
-	// could deadlock.
+	// This locks the URL, so it must come before the delivery is locked: claiming and switching off lock
+	// them in that order too, and the other way round could deadlock.
+	if took > slowAfter {
+		if err := q.MarkWebhookEndpointSlow(ctx, delivery.WebhookEndpointID); err != nil {
+			return 0, fmt.Errorf("mark URL as slow: %w", err)
+		}
+	}
 	rows, err := finishAttempt(ctx, q, delivery, sendErr)
 	if err != nil {
 		return 0, fmt.Errorf("update delivery: %w", err)

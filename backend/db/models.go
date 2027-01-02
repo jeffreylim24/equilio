@@ -87,4 +87,5 @@ type WebhookEndpoint struct {
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	DisabledAt    pgtype.Timestamptz `json:"disabled_at"`
 	LastAttemptAt pgtype.Timestamptz `json:"last_attempt_at"`
+	SlowUntil     pgtype.Timestamptz `json:"slow_until"`
 }

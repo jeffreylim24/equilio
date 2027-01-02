@@ -216,18 +216,18 @@ func TestFakeMerchant_Misbehaves(t *testing.T) {
 	createDeliveries(t, m.url)
 
 	m.down.Store(true)
-	if _, err := deliverNext(t.Context(), testPool, testClient()); err == nil {
+	if _, err := deliverNext(t.Context(), testPool, testClient(), anyLane); err == nil {
 		t.Error("delivery to a merchant that is down succeeded")
 	}
 	m.down.Store(false)
 	m.failRate.Store(100)
 	makeDue(t)
-	if _, err := deliverNext(t.Context(), testPool, testClient()); err == nil {
+	if _, err := deliverNext(t.Context(), testPool, testClient(), anyLane); err == nil {
 		t.Error("delivery to a merchant that always fails succeeded")
 	}
 	m.failRate.Store(0)
 	makeDue(t)
-	if _, err := deliverNext(t.Context(), testPool, testClient()); err != nil {
+	if _, err := deliverNext(t.Context(), testPool, testClient(), anyLane); err != nil {
 		t.Errorf("delivery to a healthy merchant: %v", err)
 	}
 

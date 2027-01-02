@@ -24,6 +24,13 @@ UPDATE webhook_endpoints
 SET disabled_at = now()
 WHERE id = @id AND disabled_at IS NULL;
 
+-- For a URL that was slow to answer. Until the 10 minutes are over, a quick answer changes nothing: a URL
+-- that hangs every other time would otherwise keep coming back to the workers that skip slow ones.
+-- name: MarkWebhookEndpointSlow :exec
+UPDATE webhook_endpoints
+SET slow_until = now() + interval '10 minutes'
+WHERE id = @id;
+
 -- FOR SHARE keeps the URL from being switched off, and workers from claiming its deliveries, until
 -- the transaction ends. If the URL is being switched off already, this waits, and then returns the
 -- new disabled_at.
