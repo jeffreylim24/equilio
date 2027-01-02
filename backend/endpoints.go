@@ -181,11 +181,12 @@ func (s *Server) disableEndpoint(ctx context.Context, endpointID int64) error {
 // secret is shown.
 //
 // Errors:
-//   - 400: malformed JSON, or a URL that is over 2,048 bytes, not ASCII, with a space, not https,
-//     without a host, with a username or password, on a port other than 443 or on a private IP
-//     address (http, any port and private addresses are allowed in dev mode)
+//   - 400: malformed JSON, text after the JSON, or a URL that is over 2,048 bytes, not ASCII, with a
+//     space, not https, without a host, with a username or password, on a port other than 443 or on a
+//     private IP address (http, any port and private addresses are allowed in dev mode)
 //   - 401: missing or invalid API key
 //   - 409: the merchant already has this URL, or 3 URLs
+//   - 413: body over 64 KB
 func (s *Server) handleCreateEndpoint(w http.ResponseWriter, r *http.Request, merchantID int64) {
 	var req struct {
 		URL string `json:"url"`

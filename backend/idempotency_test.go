@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -103,10 +101,7 @@ func TestCreateTransfer_SaveResponseFails(t *testing.T) {
 	injectFault(t,
 		"ALTER TABLE idempotency_keys ADD CONSTRAINT test_block_response CHECK (response_status IS NULL)",
 		"ALTER TABLE idempotency_keys DROP CONSTRAINT test_block_response")
-	var logged bytes.Buffer
-	previous := log.Writer()
-	log.SetOutput(&logged)
-	t.Cleanup(func() { log.SetOutput(previous) })
+	logged := captureLog(t)
 
 	rec := postTransfer("Alice", alice.ID, bob.ID, 30)
 

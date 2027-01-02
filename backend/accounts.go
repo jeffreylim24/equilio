@@ -55,9 +55,10 @@ func (s *Server) openAccount(ctx context.Context, merchantID int64, name string)
 // always starts at 0: money comes in only through a deposit or a transfer.
 //
 // Errors:
-//   - 400: malformed JSON, or a name that is blank, over 200 characters or contains a null character
+//   - 400: malformed JSON, text after the JSON, or a name that is blank, over 200 characters or contains a null character
 //   - 401: missing or invalid API key
 //   - 409: the merchant already has 100 accounts
+//   - 413: body over 64 KB
 func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request, merchantID int64) {
 	var req struct {
 		Name string `json:"name"`

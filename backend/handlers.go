@@ -1,14 +1,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -74,6 +77,25 @@ func sendFailure(w http.ResponseWriter, label string, err error) {
 	default:
 		sendInternalError(w, label, err)
 	}
+}
+
+// healthTimeout is how long the database may take to answer a health check.
+const healthTimeout = 2 * time.Second
+
+// handleHealth handles GET /healthz, for the hosting platform, so it needs no API key. It returns
+// 200 if the database answers.
+//
+// Errors:
+//   - 503: the database doesn't answer within 2 seconds
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), healthTimeout)
+	defer cancel()
+	if err := s.pool.Ping(ctx); err != nil {
+		log.Printf("health check: %v", err)
+		sendError(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	sendJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 // list is the JSON body of the endpoints that return several things.
@@ -142,12 +164,32 @@ func parsePathID(r *http.Request) (int64, error) {
 	return id, nil
 }
 
-// decodeBody reads the JSON body into v.
+// decodeBody reads the JSON body into v. Its errors are all *clientError: 413 for a body over
+// maxBodyBytes, and 400 for one that isn't a single JSON value
+// or didn't arrive whole within readTimeout.
 func decodeBody(r *http.Request, v any) error {
-	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
-		return badRequest("invalid JSON body")
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(v); err != nil {
+		return bodyError(err)
+	}
+	// Decode stops after the first value, so look for anything behind it.
+	if _, err := decoder.Token(); err != io.EOF {
+		return bodyError(err)
 	}
 	return nil
+}
+
+// bodyError returns the *clientError for a body that could not be read as one JSON value. err is
+// nil if there was a second one.
+func bodyError(err error) error {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return &clientError{
+			status: http.StatusRequestEntityTooLarge,
+			msg:    fmt.Sprintf("body must be at most %d bytes", tooLarge.Limit),
+		}
+	}
+	return badRequest("invalid JSON body")
 }
 
 // maxNameChars counts characters, not bytes, like the CHECK constraints on the name columns.

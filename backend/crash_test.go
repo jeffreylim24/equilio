@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -12,7 +13,9 @@ import (
 	osexec "os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -26,8 +29,32 @@ type serverProcess struct {
 	binary  string
 	baseURL string
 	cmd     *osexec.Cmd
-	log     bytes.Buffer
+	log     safeBuffer
 	devMode string // the server's DEV_MODE
+}
+
+// safeBuffer is a bytes.Buffer that can be read while the server is still writing to it.
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *safeBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
 }
 
 // serverAppName marks the server's connections, so the tests can tell them from their own.
@@ -88,8 +115,6 @@ func (s *serverProcess) start(t *testing.T) {
 			return
 		}
 	}
-	s.cmd.Process.Kill()
-	s.cmd.Wait() // the log is only safe to read once the process has ended
 	t.Fatalf("server did not start:\n%s", s.log.String())
 }
 
@@ -101,6 +126,44 @@ func (s *serverProcess) kill(t *testing.T) {
 	}
 	s.cmd.Wait()
 }
+
+// signal sends the server a signal that it can react to.
+func (s *serverProcess) signal(t *testing.T, sig os.Signal) {
+	t.Helper()
+	if err := s.cmd.Process.Signal(sig); err != nil {
+		t.Fatalf("send %v: %v", sig, err)
+	}
+}
+
+// waitUntilClosed waits until the server refuses new connections.
+func (s *serverProcess) waitUntilClosed(t *testing.T) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		conn, err := net.Dial("tcp", s.addr())
+		if err != nil {
+			return
+		}
+		conn.Close()
+	}
+	t.Fatal("server still accepts connections after 5 seconds")
+}
+
+// waitForExit waits until the server has ended by itself and returns how it ended.
+func (s *serverProcess) waitForExit(t *testing.T, limit time.Duration) *os.ProcessState {
+	t.Helper()
+	ended := make(chan struct{})
+	go func() { s.cmd.Wait(); close(ended) }()
+	select {
+	case <-ended:
+	case <-time.After(limit):
+		s.cmd.Process.Kill()
+		<-ended
+		t.Fatalf("server was still running after %v:\n%s", limit, s.log.String())
+	}
+	return s.cmd.ProcessState
+}
+
+func (s *serverProcess) addr() string { return strings.TrimPrefix(s.baseURL, "http://") }
 
 // letLeasesRunOut stands in for the 30 seconds after a crash. It first waits until Postgres has
 // ended the dead server's last statements, because one of those could still claim a delivery.
@@ -222,6 +285,166 @@ func TestServer_RegisterFollowsDevMode(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestServer_Wiring checks what only main connects: the health check, the ledger check and the
+// server's timeouts.
+func TestServer_Wiring(t *testing.T) {
+	resetDB(t)
+	server := buildServer(t)
+	server.start(t)
+
+	conn, err := net.Dial("tcp", server.addr())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer conn.Close()
+	start := time.Now()
+	// No blank line, so the headers never end.
+	if _, err := io.WriteString(conn, "GET /healthz HTTP/1.1\r\nHost: equilio\r\n"); err != nil {
+		t.Fatalf("send half a request: %v", err)
+	}
+
+	res, err := http.Get(server.baseURL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Errorf("GET /healthz: status = %d, want 200", res.StatusCode)
+	}
+
+	// Between the 5 s for headers and the 10 s for a whole request.
+	conn.SetReadDeadline(start.Add(8 * time.Second))
+	if _, err := io.ReadAll(conn); err != nil {
+		t.Errorf("wait for the server to hang up: %v", err)
+	}
+	if took := time.Since(start); took < 4*time.Second {
+		t.Errorf("server hung up after %v, want about 5 s", took)
+	}
+
+	// It has had those 5 seconds to check the ledger.
+	if got := server.log.String(); !strings.Contains(got, "ledger clean") {
+		t.Errorf("log = %q, want it to say ledger clean", got)
+	}
+}
+
+// openTransfer is a transfer that the server can't finish until release is called.
+type openTransfer struct {
+	alice, bob db.Account
+	release    func()
+	status     chan int // gets the status of the answer, or 0 if there was none
+}
+
+// startOpenTransfer starts the server and sends it a transfer of 200 of Alice's 500 to Bob, which
+// waits for a lock on Alice's account.
+func startOpenTransfer(t *testing.T, server *serverProcess) openTransfer {
+	t.Helper()
+	resetDB(t)
+	tr := openTransfer{alice: createAccount(t, "Alice"), bob: createAccount(t, "Bob"), status: make(chan int, 1)}
+	seed(t, tr.alice.ID, 500)
+	server.start(t)
+
+	blocker, err := testPool.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	tr.release = func() { blocker.Rollback(context.Background()) } // does nothing the second time
+	t.Cleanup(tr.release)
+	if _, err := blocker.Exec(t.Context(), "SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE", tr.alice.ID); err != nil {
+		t.Fatalf("lock account: %v", err)
+	}
+
+	req, err := newTransferRequest(t.Context(), server.baseURL, "Alice", "k", transferBody(tr.alice.ID, tr.bob.ID, 200))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	go func() {
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			tr.status <- 0
+			return
+		}
+		res.Body.Close()
+		tr.status <- res.StatusCode
+	}()
+	waitFor(t, "SELECT count(*) FROM pg_stat_activity WHERE "+isServer+" AND wait_event_type = 'Lock'", 1)
+	return tr
+}
+
+// TestShutdown_FinishesRequests stops the server politely in the middle of a transfer. Alice must
+// still get her answer.
+func TestShutdown_FinishesRequests(t *testing.T) {
+	server := buildServer(t)
+	for _, sig := range []os.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		t.Run(sig.String(), func(t *testing.T) {
+			tr := startOpenTransfer(t, server)
+
+			server.signal(t, sig)
+			// Released any earlier, the transfer could finish before the shutdown began.
+			server.waitUntilClosed(t)
+			tr.release()
+
+			if got := <-tr.status; got != http.StatusCreated {
+				t.Errorf("transfer: status = %d, want 201 (0 means no answer)", got)
+			}
+			if state := server.waitForExit(t, 5*time.Second); state.ExitCode() != 0 {
+				t.Errorf("server ended with %v, want exit code 0:\n%s", state, server.log.String())
+			}
+			checkBalances(t, map[int64]int64{tr.alice.ID: 300, tr.bob.ID: 200})
+			checkLedgerClean(t)
+		})
+	}
+}
+
+// TestShutdown_SecondSignal checks that someone who presses Ctrl+C again doesn't have to wait for
+// the open requests.
+func TestShutdown_SecondSignal(t *testing.T) {
+	server := buildServer(t)
+	tr := startOpenTransfer(t, server)
+	server.signal(t, syscall.SIGINT)
+	server.waitUntilClosed(t)
+
+	server.signal(t, syscall.SIGINT)
+
+	state := server.waitForExit(t, 5*time.Second)
+	if status := state.Sys().(syscall.WaitStatus); status.Signal() != syscall.SIGINT {
+		t.Errorf("server ended with %v, want it ended by the signal", state)
+	}
+	tr.release()
+	waitFor(t, "SELECT count(*) FROM pg_stat_activity WHERE "+isServer, 0)
+	checkBalances(t, map[int64]int64{tr.alice.ID: 500, tr.bob.ID: 0})
+	checkLedgerClean(t)
+}
+
+// TestShutdown_GivesUp has a request that never finishes. The server must exit anyway, after 35
+// seconds:
+//
+//	SLOW_TESTS=1 go test -count=1 -v -run TestShutdown_GivesUp .
+func TestShutdown_GivesUp(t *testing.T) {
+	if os.Getenv("SLOW_TESTS") == "" {
+		t.Skip("takes 35 seconds; set SLOW_TESTS=1 to run it")
+	}
+	server := buildServer(t)
+	tr := startOpenTransfer(t, server)
+	start := time.Now()
+	server.signal(t, syscall.SIGTERM)
+
+	state := server.waitForExit(t, 40*time.Second)
+
+	if state.ExitCode() != 0 {
+		t.Errorf("server ended with %v, want exit code 0", state)
+	}
+	if took := time.Since(start); took < 34*time.Second {
+		t.Errorf("server gave up after %v, want 35 s", took)
+	}
+	if got := server.log.String(); !strings.Contains(got, "requests still open") {
+		t.Errorf("log = %q, want it to say that requests were still open", got)
+	}
+	tr.release()
+	waitFor(t, "SELECT count(*) FROM pg_stat_activity WHERE "+isServer, 0)
+	checkBalances(t, map[int64]int64{tr.alice.ID: 500, tr.bob.ID: 0})
+	checkLedgerClean(t)
 }
 
 // TestKillServer kills the real server with kill -9 at the worst moments, starts it again, and

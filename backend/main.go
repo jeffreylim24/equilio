@@ -1,6 +1,7 @@
 // Command backend runs the Equilio payments API: merchants create accounts and
-// move money between them over HTTP. The relay and the webhook workers run in the
-// background of the same process.
+// move money between them over HTTP. The relay, the webhook workers and an hourly check of
+// the ledger run in the background of the same process. SIGINT or SIGTERM stops it once the
+// open requests are finished.
 //
 // It reads DATABASE_URL (required), PORT (default 8080) and DEV_MODE from the environment.
 // DEV_MODE=true lets merchants register http URLs and private addresses, and lets webhooks go there,
@@ -9,14 +10,38 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jeffreylim24/equilio/backend/db"
 )
+
+// maxConns is set because pgx's own default depends on the machine's CPUs. The hosted database
+// allows 20 connections, which leaves room for migrations and psql.
+const maxConns = 10
+
+// openPool connects to the database and checks that it answers.
+func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
+	}
+	cfg.MaxConns = maxConns
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("create pool: %w", err)
+	}
+	// The pool connects lazily, so Ping is what actually proves the DB is reachable.
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("connect to Postgres: %w", err)
+	}
+	return pool, nil
+}
 
 func main() {
 	cfg, err := loadConfig(os.Getenv)
@@ -25,26 +50,25 @@ func main() {
 	}
 
 	// Bounds startup only. Handlers must use r.Context(): this one expires after 5 s.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	startupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	pool, err := pgxpool.New(ctx, cfg.databaseURL)
+	// Never closed: Close waits for every connection, so one stuck request could block the exit.
+	pool, err := openPool(startupCtx, cfg.databaseURL)
 	if err != nil {
-		log.Fatalf("parse DATABASE_URL: %v", err)
+		log.Fatal(err)
 	}
-	defer pool.Close()
+	queries := db.New(pool)
 
-	// pgxpool.New connects lazily, so Ping is what actually proves the DB is reachable.
-	if err := pool.Ping(ctx); err != nil {
-		log.Fatalf("connect to Postgres: %v", err)
-	}
+	// Never canceled: all three are safe to stop at any point, so they end with the process, after the
+	// open requests. A webhook that was being sent is sent again once its lease runs out, as after a crash.
+	background := context.Background()
+	go runRelay(background, pool)
+	go runWorkers(background, pool, newWebhookClient(cfg.devMode))
+	go runEvery(background, reconcileInterval, func(ctx context.Context) { logReconciliation(ctx, queries) })
 
-	// Never canceled: both are safe to stop at any point, so they end with the process.
-	go runRelay(context.Background(), pool)
-	go runWorkers(context.Background(), pool, newWebhookClient(cfg.devMode))
-
-	srv := &Server{queries: db.New(pool), pool: pool, devMode: cfg.devMode}
-
+	srv := &Server{queries: queries, pool: pool, devMode: cfg.devMode}
 	log.Printf("listening on %v", cfg.port)
-	log.Fatal(http.ListenAndServe(":"+cfg.port, srv.routes()))
+	if err := serveUntilSignal(newHTTPServer(":"+cfg.port, srv.routes())); err != nil {
+		log.Fatal(err)
+	}
 }

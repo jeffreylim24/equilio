@@ -24,6 +24,15 @@ func runLoop(ctx context.Context, name string, step func(context.Context) (bool,
 	}
 }
 
+// runEvery calls do at once, and again each time interval has passed since the last call ended,
+// until ctx is canceled.
+func runEvery(ctx context.Context, interval time.Duration, do func(context.Context)) {
+	for ctx.Err() == nil {
+		do(ctx)
+		pause(ctx, interval)
+	}
+}
+
 // pause waits for d, or until ctx is canceled.
 func pause(ctx context.Context, d time.Duration) {
 	select {
