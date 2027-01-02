@@ -282,12 +282,6 @@ func claimAll(t *testing.T, q *db.Queries, from lane) (urls []string) {
 	}
 }
 
-// makeProven makes a URL look registered 10 minutes ago, so that it isn't new any more.
-func makeProven(t *testing.T, url string) {
-	t.Helper()
-	exec(t, "UPDATE webhook_endpoints SET created_at = now() - interval '10 minutes' WHERE url = $1", url)
-}
-
 // TestClaimNextDelivery_Lanes gives Alice a URL of each kind. The quickest comes last, so that a worker
 // that should skip the others would take them first.
 func TestClaimNextDelivery_Lanes(t *testing.T) {

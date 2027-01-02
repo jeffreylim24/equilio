@@ -20,9 +20,11 @@ import (
 )
 
 // fakeMerchant is a merchant's server that receives webhooks the way a careful merchant should,
-// and can be told to misbehave. Give its url to addEndpoint, which also sets the secret it expects.
+// and can be told to misbehave. Give its url to addEndpoint. If it is registered some other way, put the
+// secret it got in secret before the first webhook.
 type fakeMerchant struct {
-	url string
+	url    string
+	secret string // that webhooks must be signed with
 
 	down     atomic.Bool   // drop every connection without an answer
 	failRate atomic.Uint32 // percentage of requests to answer with a 500
@@ -40,6 +42,7 @@ func startFakeMerchant(t *testing.T) *fakeMerchant {
 	t.Helper()
 	m := &fakeMerchant{payments: map[int64]db.Transfer{}}
 	m.url = startMerchant(t, m.receive)
+	m.secret = webhookSecret(m.url)
 	return m
 }
 
@@ -61,7 +64,7 @@ func (m *fakeMerchant) receive(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done() // until the sender is gone
 		return
 	}
-	switch err := verifyWebhook(webhookSecret(m.url), r.Header.Get("Equilio-Signature"), body, time.Now()); {
+	switch err := verifyWebhook(m.secret, r.Header.Get("Equilio-Signature"), body, time.Now()); {
 	case errors.Is(err, errOldWebhook):
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -159,7 +162,7 @@ func TestFakeMerchant_Rejects(t *testing.T) {
 	const body = `{"id":1,"type":"transfer.created","data":{"id":1,"amount":500}}`
 	now := time.Now()
 	m := startFakeMerchant(t)
-	secret := webhookSecret(m.url)
+	secret := m.secret
 	old := signatureHeader(secret, now.Add(-6*time.Minute), []byte(body))
 	_, oldSignature, _ := strings.Cut(old, ",")
 
@@ -190,7 +193,7 @@ func TestFakeMerchant_Rejects(t *testing.T) {
 func TestFakeMerchant_CountsOnce(t *testing.T) {
 	const body = `{"id":1,"type":"transfer.created","data":{"id":1,"amount":500}}`
 	m := startFakeMerchant(t)
-	signature := signatureHeader(webhookSecret(m.url), time.Now(), []byte(body))
+	signature := signatureHeader(m.secret, time.Now(), []byte(body))
 
 	statuses := make([]int, 20)
 	var wg sync.WaitGroup

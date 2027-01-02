@@ -232,6 +232,11 @@ func transferBody(from, to, amount int64) string {
 	return fmt.Sprintf(`{"from_account_id": %d, "to_account_id": %d, "amount": %d}`, from, to, amount)
 }
 
+// testMoneyBody returns the JSON body of POST /test/deposits and POST /test/withdrawals.
+func testMoneyBody(accountID, amount int64) string {
+	return fmt.Sprintf(`{"account_id": %d, "amount": %d}`, accountID, amount)
+}
+
 // postTransfer sends POST /transfers with a fresh idempotency key, so every call is a new payment.
 // caller is the merchant's name, as given to createAccount.
 func postTransfer(caller string, from, to, amount int64) *httptest.ResponseRecorder {
@@ -257,19 +262,23 @@ func postTest(caller, path, key string, accountID, amount int64) *httptest.Respo
 		path:           path,
 		apiKey:         caller + "-key",
 		idempotencyKey: key,
-		body:           fmt.Sprintf(`{"account_id": %d, "amount": %d}`, accountID, amount),
+		body:           testMoneyBody(accountID, amount),
 	})
 }
 
-// newTransferRequest builds POST /transfers for a server on the network. caller is the merchant's
-// name, as given to createAccount.
-func newTransferRequest(ctx context.Context, baseURL, caller, key, body string) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/transfers", strings.NewReader(body))
+// newPostRequest builds a POST for a server on the network. An empty apiKey or idempotencyKey means that
+// header is not sent.
+func newPostRequest(ctx context.Context, url, apiKey, idempotencyKey, body string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+caller+"-key")
-	req.Header.Set("Idempotency-Key", key)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
 	return req, nil
 }
 
@@ -320,6 +329,12 @@ func addEndpoint(t *testing.T, acc db.Account, url string) {
 	t.Helper()
 	exec(t, "INSERT INTO webhook_endpoints (merchant_id, url, secret) VALUES ($1, $2, $3)",
 		acc.MerchantID, url, webhookSecret(url))
+}
+
+// makeProven makes a URL look registered 10 minutes ago, so that it isn't new any more.
+func makeProven(t *testing.T, url string) {
+	t.Helper()
+	exec(t, "UPDATE webhook_endpoints SET created_at = now() - interval '10 minutes' WHERE url = $1", url)
 }
 
 // relayOne runs relayNextEvent and checks whether it found an event.
